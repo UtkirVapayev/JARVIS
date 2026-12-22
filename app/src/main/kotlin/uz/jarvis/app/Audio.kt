@@ -14,7 +14,7 @@ import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
 
 /** Mikrofon faqat [start] va [stop] orasida ishlaydi. Yozuv faylga tushmaydi. */
-class Recorder {
+class Recorder(private val seconds: Int = MAX_SECONDS, private val level: (Float) -> Unit = {}) {
     @Volatile private var running = false
     @Volatile private var cancelled = false
 
@@ -36,13 +36,14 @@ class Recorder {
                     r.startRecording()
                     val b = ByteArray(3200)
                     var good = true
-                    while (running && out.size() < MAX_BYTES) {
+                    while (running && out.size() < RATE * 2 * seconds) {
                         val n = r.read(b, 0, b.size)
                         if (n < 0) {
                             good = false
                             break
                         }
                         out.write(b, 0, n)
+                        level(loudness(b, 0, n))
                     }
                     good
                 }
@@ -69,12 +70,24 @@ class Recorder {
     companion object {
         const val RATE = 16_000
         const val MAX_SECONDS = 60
-        private const val MAX_BYTES = RATE * 2 * MAX_SECONDS
     }
 }
 
+/** 0..1, quloqqa yaqin (logarifmik) shkala. */
+fun loudness(b: ByteArray, from: Int, n: Int): Float {
+    var s = 0.0
+    var i = from
+    while (i + 1 < from + n) {
+        val v = (b[i].toInt() and 255) or (b[i + 1].toInt() shl 8)
+        s += v.toDouble() * v
+        i += 2
+    }
+    val rms = kotlin.math.sqrt(s / maxOf(1, n / 2))
+    return ((20 * kotlin.math.log10(rms / 32768 + 1e-6) + 50) / 40).toFloat().coerceIn(0f, 1f)
+}
+
 /** Bitta javobni o'qiydi. */
-class Player(context: Context) {
+class Player(context: Context, private val level: (Float) -> Unit = {}) {
     private val manager = context.getSystemService(AudioManager::class.java)
     @Volatile private var stopped = false
 
@@ -112,6 +125,7 @@ class Player(context: Context) {
             t.play()
             var at = 0
             while (!stopped && at < p.data.size) {
+                level(loudness(p.data, at, minOf(4800, p.data.size - at)))
                 val n = t.write(p.data, at, minOf(4800, p.data.size - at))
                 if (n <= 0) break
                 at += n

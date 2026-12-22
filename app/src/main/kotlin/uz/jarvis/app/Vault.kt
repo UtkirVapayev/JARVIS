@@ -59,6 +59,24 @@ class Vault(context: Context) {
         }
     }
 
+    /**
+     * "Ovoz bilan to'liq" rejimi: DEK nusxasi barmoq izisiz ochiladigan kalit bilan o'raladi.
+     * Faqat ochiq omborda va foydalanuvchi alohida tasdiqlagach chaqiriladi.
+     */
+    @Synchronized
+    fun allowVoice(quick: Quick) = quick.write(VOICE, dek ?: throw GeneralSecurityException("qulflangan"))
+
+    @Synchronized
+    fun unlockByVoice(quick: Quick): Boolean {
+        if (dek != null) return true
+        // Asosiy kalit yo'qolgan bo'lsa (ekran qulfi olib tashlangan), ovoz ham ochmasin.
+        if (!File(dir, "key").exists() || !store().containsAlias(ALIAS)) return false
+        val d = quick.read(VOICE) ?: return false
+        if (d.size != 32) return false
+        dek = d
+        return true
+    }
+
     @Synchronized
     fun lock() {
         dek?.fill(0)
@@ -132,9 +150,10 @@ class Vault(context: Context) {
         return g.generateKey()
     }
 
-    private companion object {
-        const val ALIAS = "jarvis.kek.v1"
-        const val AES = "AES/GCM/NoPadding"
-        const val IV = 12
+    companion object {
+        const val VOICE = "voicekey"
+        private const val ALIAS = "jarvis.kek.v1"
+        private const val AES = "AES/GCM/NoPadding"
+        private const val IV = 12
     }
 }

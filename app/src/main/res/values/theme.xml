@@ -9,4 +9,30 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+    <style name="Dialog" />
+    <style name="Dialog.Gologramma" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#55DDF5</item>
+        <item name="android:colorBackground">#040B12</item>
+        <item name="android:textColorPrimary">#E6F6FB</item>
+    </style>
+    <style name="Dialog.Samarqand" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#36D1C4</item>
+        <item name="android:colorBackground">#06142B</item>
+        <item name="android:textColorPrimary">#F3EEDF</item>
+    </style>
+    <style name="Dialog.Koinot" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#C79BFF</item>
+        <item name="android:colorBackground">#0C0718</item>
+        <item name="android:textColorPrimary">#F2ECFB</item>
+    </style>
+    <style name="Dialog.Chogh" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#FF8A4C</item>
+        <item name="android:colorBackground">#0D0705</item>
+        <item name="android:textColorPrimary">#FBEFE8</item>
+    </style>
+    <style name="Dialog.Kunduz" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#0B66A8</item>
+        <item name="android:colorBackground">#F3F6F8</item>
+        <item name="android:textColorPrimary">#14222D</item>
+    </style>
 </resources>

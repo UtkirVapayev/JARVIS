@@ -9,6 +9,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
@@ -30,12 +31,16 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.CheckBox
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -49,9 +54,12 @@ import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Conversation
 import uz.jarvis.core.Decision
 import uz.jarvis.core.Gemini
+import uz.jarvis.core.HandsFree
 import uz.jarvis.core.Json
+import uz.jarvis.core.Look
 import uz.jarvis.core.Model
 import uz.jarvis.core.ModelException
+import uz.jarvis.core.Mood
 import uz.jarvis.core.Notes
 import uz.jarvis.core.Outcome
 import uz.jarvis.core.PhoneTools
@@ -59,6 +67,7 @@ import uz.jarvis.core.Prompt
 import uz.jarvis.core.Proposal
 import uz.jarvis.core.Speech
 import uz.jarvis.core.ToolRegistry
+import uz.jarvis.core.VoicePrint
 import uz.jarvis.core.Wav
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -68,6 +77,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+
+/** Ovoz bilan ochib bo'lmadi: oddiy yo'l (barmoq izi) taklif qilinadi. */
+private class VoiceRefused : Exception()
 
 class MainActivity : Activity() {
     private class Line(val who: String, val text: String)
@@ -83,12 +95,15 @@ class MainActivity : Activity() {
 
     private lateinit var vault: Vault
     private lateinit var notes: Notes
+    private lateinit var quick: Quick
+    private var look = Look.all[0]
 
     // Faqat ochiq holatda to'ladi, faqat asosiy oqimda ishlatiladi.
     private var conversation = Conversation()
     private val lines = ArrayList<Line>()
     private var shared: String? = null
     private var busy = false
+    private var typing = false
     private var visible = false
     private var authenticating = false
     private var lastPromptEnd = 0L
@@ -108,6 +123,17 @@ class MainActivity : Activity() {
     private var graceUntil = 0L
     private val dialogs = ArrayList<Dialog>()
 
+    private val BG get() = look.bg
+    private val CARD get() = look.card
+    private val MINE get() = look.mine
+    private val TEXT get() = look.text
+    private val MUTED get() = look.muted
+    private val ACCENT get() = look.accent
+    private val WARN get() = look.warn
+
+    private lateinit var hud: HudView
+    private lateinit var hudText: TextView
+    private lateinit var lockHud: HudView
     private lateinit var lockView: LinearLayout
     private lateinit var lockText: TextView
     private lateinit var lockButton: Button
@@ -123,6 +149,8 @@ class MainActivity : Activity() {
         super.onCreate(state)
         protect(window)
         vault = Vault(this)
+        quick = Quick(this)
+        look = Look.of(getSharedPreferences("korinish", MODE_PRIVATE).getString("mavzu", null))
         notes = Notes({ vault.read("notes") }, { vault.write("notes", it) })
         setContentView(build())
         window.decorView.filterTouchesWhenObscured = true
@@ -140,7 +168,11 @@ class MainActivity : Activity() {
         super.onStart()
         visible = true
         // Bekor qilingan parol oynasidan qaytish yangi oynani ochib yubormasin.
-        if (!vault.open && !authenticating && SystemClock.elapsedRealtime() - lastPromptEnd > 1500) unlock()
+        if (!vault.open && !authenticating && SystemClock.elapsedRealtime() - lastPromptEnd > 1500) {
+            if (Ears.trusted() && HandsFree.of(quick.text("mode")) == HandsFree.FULL) openWith { if (!vault.unlockByVoice(quick)) throw VoiceRefused() }
+            else unlock()
+        }
+        WakeService.sync(this)
     }
 
     override fun onStop() {
@@ -170,6 +202,8 @@ class MainActivity : Activity() {
 
     private fun lock() {
         session.incrementAndGet()
+        Ears.front = null
+        Ears.trustedUntil = 0
         http?.cancel()
         http = null
         recorder?.cancel()
@@ -188,6 +222,7 @@ class MainActivity : Activity() {
         busy = false
         input.setText("")
         list.removeAllViews()
+        Ears.hold = false
         showLocked("Qulflandi.")
     }
 
@@ -209,11 +244,15 @@ class MainActivity : Activity() {
             return
         }
         authenticate("Jarvis", "Shifrlangan suhbatni ochish") { ok ->
-            if (!ok) return@authenticate
+            if (ok) openWith { vault.unlock() }
+        }
+    }
+
+    private fun openWith(open: () -> Unit) {
             val s = session.get()
             worker.execute {
                 val result = runCatching {
-                    vault.unlock()
+                    open()
                     if (s != session.get()) {
                         // Ochilayotganda ilovadan chiqib ketilgan: kalit xotirada qolmasin.
                         vault.lock()
@@ -235,11 +274,10 @@ class MainActivity : Activity() {
                         afterUnlock()
                     }, { e ->
                         vault.lock()
-                        damaged(e is VaultLost)
+                        if (e is VoiceRefused) unlock() else damaged(e is VaultLost)
                     })
                 }
             }
-        }
     }
 
     private fun afterUnlock() {
@@ -247,7 +285,18 @@ class MainActivity : Activity() {
             backupDone = false
             runCatching { vault.write("backup", LocalDate.now().toString()) }
         }
+        WakeService.sync(this)
+        Ears.front = { pcm ->
+            val key = runCatching { vault.read("apikey") }.getOrNull()
+            if (key != null && visible && !busy && recorder == null && player == null && dialogs.isEmpty()) {
+                heard(key, Voice.bytes(pcm), session.get())
+            }
+        }
+        val carried = Ears.carry
+        Ears.carry = null
+        val key = runCatching { vault.read("apikey") }.getOrNull()
         if (restoreIn != null) restore()
+        else if (carried != null && key != null) ask(key, carried, carried, null, true)
         else if (runCatching { vault.read("apikey") }.getOrNull() == null) settings()
     }
 
@@ -268,6 +317,8 @@ class MainActivity : Activity() {
             .setPositiveButton("O'chirish") { _, _ ->
                 lock()
                 vault.wipe()
+                quick.wipe()
+                WakeService.sync(this)
                 showLocked("Tozalandi.")
             },
     )
@@ -398,7 +449,7 @@ class MainActivity : Activity() {
         }
 
         override fun choose(title: String, options: List<String>): Int = await(s, -1) { f ->
-            val d = AlertDialog.Builder(this@MainActivity).setTitle(title).setCancelable(false)
+            val d = AlertDialog.Builder(this@MainActivity, dialogStyle()).setTitle(title).setCancelable(false)
                 .setItems(options.toTypedArray<CharSequence>()) { _, i -> f.complete(i) }
                 .setNegativeButton("Bekor qilish") { _, _ -> f.complete(-1) }
                 .create()
@@ -507,9 +558,10 @@ class MainActivity : Activity() {
             return
         }
         val s = session.get()
-        val r = Recorder()
+        val r = Recorder(level = { hud.level = it })
         recorder = r
         recordStart = SystemClock.elapsedRealtime()
+        Ears.hold = true
         r.start { pcm -> main.post { if (recorder === r) heard(key, pcm, s) } }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         tick(r)
@@ -555,7 +607,7 @@ class MainActivity : Activity() {
         if (Speech.spoken(text).isEmpty()) return
         hush()
         val client = GeminiHttp(key)
-        val p = Player(this)
+        val p = Player(this) { hud.level = it }
         speaking = client
         player = p
         refresh()
@@ -580,6 +632,19 @@ class MainActivity : Activity() {
     }
 
     private fun actionLabel() {
+        Ears.hold = recorder != null || player != null
+        hud.mood = when {
+            recorder != null -> Mood.LISTENING
+            player != null -> Mood.SPEAKING
+            busy -> Mood.THINKING
+            else -> Mood.IDLE
+        }
+        hudText.text = when (hud.mood) {
+            Mood.LISTENING -> "Tinglayapman"
+            Mood.SPEAKING -> "Gapiryapman"
+            Mood.THINKING -> "O'ylayapman"
+            else -> if (Ears.running) "\"Jarvis\" deb chaqiring" else "Tayyorman"
+        }
         val t = when {
             recorder != null -> {
                 val n = ((SystemClock.elapsedRealtime() - recordStart) / 1000).toInt()
@@ -625,7 +690,7 @@ class MainActivity : Activity() {
             addView(password, gap(12))
             addView(problem, gap(8))
         }
-        val d = AlertDialog.Builder(this).setTitle("Zaxira nusxa").setView(ScrollView(this).apply { addView(box) })
+        val d = AlertDialog.Builder(this, dialogStyle()).setTitle("Zaxira nusxa").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Parolni saqladim, davom etish", null).setNegativeButton("Yopish", null).create()
         show(d)
         val yes = d.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -738,7 +803,7 @@ class MainActivity : Activity() {
             addView(password, gap(12))
             addView(problem, gap(8))
         }
-        val d = AlertDialog.Builder(this).setTitle("Zaxiradan tiklash").setView(ScrollView(this).apply { addView(box) })
+        val d = AlertDialog.Builder(this, dialogStyle()).setTitle("Zaxiradan tiklash").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Tiklash", null).setNegativeButton("Yopish", null).create()
         show(d)
         val yes = d.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -788,6 +853,8 @@ class MainActivity : Activity() {
         name.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         name.setText(model())
         val problem = label("", 14f, WARN)
+        val style = button("Ko'rinish: ${look.title}", false)
+        val hands = button("Qo'lsiz rejim va ovozim", false)
         val save = button("Zaxira nusxa olish", false)
         val open = button("Zaxiradan tiklash", false)
         val box = column().apply {
@@ -796,11 +863,13 @@ class MainActivity : Activity() {
             addView(key, gap(12))
             addView(name, gap(12))
             addView(problem, gap(8))
-            addView(label(lastBackup(), 14f, MUTED), gap(8))
+            addView(style, gap(8))
+            addView(hands, gap(4))
+            addView(label(lastBackup(), 14f, MUTED), gap(12))
             addView(save, gap(4))
             addView(open, gap(4))
         }
-        val d = AlertDialog.Builder(this)
+        val d = AlertDialog.Builder(this, dialogStyle())
             .setTitle("Sozlamalar")
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Saqlash", null)
@@ -808,6 +877,14 @@ class MainActivity : Activity() {
             .setNeutralButton("Hammasini o'chirish") { _, _ -> confirmWipe() }
             .create()
         show(d)
+        style.setOnClickListener {
+            d.dismiss()
+            looks()
+        }
+        hands.setOnClickListener {
+            d.dismiss()
+            handsFree()
+        }
         save.setOnClickListener {
             d.dismiss()
             backup()
@@ -827,10 +904,262 @@ class MainActivity : Activity() {
                     val ok = runCatching {
                         if (k.isNotEmpty()) vault.write("apikey", k)
                         vault.write("model", m)
+                        if (HandsFree.of(quick.text("mode")) != HandsFree.OFF) shareKey()
                     }.isSuccess
                     if (ok) d.dismiss() else problem.text = "Saqlab bo'lmadi."
                 }
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- ko'rinish tanlash
+
+    private fun looks() {
+        val box = column().apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
+        val d = AlertDialog.Builder(this, dialogStyle()).setTitle("Ko'rinish").setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Yopish", null).create()
+        for (k in Look.all) {
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = round(k.bg, 14).apply { setStroke(dp(if (k.id == look.id) 3 else 1), if (k.id == look.id) k.accent else k.card) }
+                addView(HudView(context, k), LinearLayout.LayoutParams(dp(84), dp(84)))
+                addView(column().apply {
+                    addView(label(k.title, 17f, k.accent))
+                    addView(label(k.about, 14f, k.muted))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+                contentDescription = "${k.title}. ${k.about}" + if (k.id == look.id) ". Tanlangan" else ""
+                setOnClickListener {
+                    d.dismiss()
+                    wear(k)
+                }
+            }
+            box.addView(row, gap(8))
+        }
+        show(d)
+    }
+
+    private fun wear(k: Look) {
+        look = k
+        getSharedPreferences("korinish", MODE_PRIVATE).edit().putString("mavzu", k.id).apply()
+        val draft = input.text.toString()
+        setContentView(build())
+        window.decorView.filterTouchesWhenObscured = true
+        input.setText(draft)
+        if (vault.open) {
+            lockView.visibility = View.GONE
+            refresh()
+        } else showLocked("Qulflandi.")
+    }
+
+    // ---------------------------------------------------------------- qo'lsiz rejim
+
+    private fun shareKey() {
+        vault.read("apikey")?.let { quick.write("apikey", it) }
+        quick.write("model", model())
+    }
+
+    private fun handsFree() {
+        val now = HandsFree.of(quick.text("mode"))
+        val trained = quick.read("print") != null
+        val group = RadioGroup(this)
+        val names = listOf(
+            HandsFree.OFF to "O'chiq\nMikrofon faqat \"Gapirish\" bosilganda ishlaydi.",
+            HandsFree.LIMITED to "Cheklangan (tavsiya)\n\"Jarvis\" desangiz savolga javob beradi, chiroq, ovoz va batareya bilan ishlaydi. Qolganiga barmoq izi kerak.",
+            HandsFree.FULL to "Ovoz bilan to'liq\nOvozingiz eslatma va suhbatni ham ochadi. Ovozingiz yozuvi yoki nusxasi ham ochishi mumkin.",
+        )
+        val ids = names.associate { (m, t) ->
+            val b = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = t
+                textSize = 15f
+                setTextColor(TEXT)
+                setPadding(dp(8), dp(8), 0, dp(8))
+                isChecked = m == now
+            }
+            group.addView(b, gap(4))
+            b.id to m
+        }
+        val strict = CheckBox(this).apply {
+            text = "Ovozni qattiqroq tekshirish (begona kamroq o'tadi, sizni ham ba'zan tanimasligi mumkin)"
+            textSize = 14f
+            setTextColor(TEXT)
+            isChecked = quick.text("strict") == "1"
+        }
+        val teach = button(if (trained) "Ovozimni qayta o'rgatish" else "Ovozimni o'rgatish", !trained)
+        val problem = label(if (now != HandsFree.OFF) "Holat: ${Ears.status.ifEmpty { if (Ears.running) "tinglayapti" else "to'xtagan" }}" else "", 14f, WARN)
+        val box = column().apply {
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(label("Chaqiruv so'zi telefonning o'zida taniladi. Mikrofon doim yoniq turadi va batareya ko'proq sarflanadi.", 14f, MUTED))
+            addView(group, gap(8))
+            addView(strict, gap(8))
+            addView(teach, gap(12))
+            addView(problem, gap(8))
+        }
+        val d = AlertDialog.Builder(this, dialogStyle()).setTitle("Qo'lsiz rejim").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Saqlash", null).setNegativeButton("Yopish", null).create()
+        show(d)
+        teach.setOnClickListener {
+            d.dismiss()
+            teach()
+        }
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val mode = ids[group.checkedRadioButtonId] ?: HandsFree.OFF
+            val need = listOfNotNull(
+                Manifest.permission.RECORD_AUDIO,
+                if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null,
+            ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            when {
+                mode != HandsFree.OFF && quick.read("print") == null -> problem.text = "Avval ovozingizni o'rgating."
+                mode != HandsFree.OFF && Manifest.permission.RECORD_AUDIO in need -> {
+                    problem.text = "Mikrofonga ruxsat bering va yana \"Saqlash\"ni bosing."
+                    requestPermissions(need.toTypedArray(), ASK_HANDS)
+                }
+                mode != HandsFree.OFF && runCatching { vault.read("apikey") }.getOrNull() == null -> problem.text = "Avval Gemini kalitini kiriting."
+                else -> {
+                    if (mode != HandsFree.OFF && need.isNotEmpty()) requestPermissions(need.toTypedArray(), ASK_HANDS)
+                    runCatching { quick.write("strict", if (strict.isChecked) "1" else "0") }
+                    d.dismiss()
+                    if (mode == HandsFree.FULL && now != HandsFree.FULL) warnFull() else apply(mode)
+                }
+            }
+        }
+    }
+
+    private fun warnFull() = show(
+        dialog(
+            "Ovoz qulf o'rnini bosadimi?",
+            "Bu rejimda ovozingiz tanilsa, eslatmalar, suhbat va kontaktlar barmoq izisiz ochiladi.\n\n" +
+                "Ovozingiz yozib olingan yoki sun'iy yasalgan bo'lsa, begona ham ochishi mumkin. Ma'lumot kaliti ham telefonda kuchsizroq himoyada turadi.\n\n" +
+                "Telefonning o'z qulfi o'zgarmaydi. Barcha eslatmalarni o'chirish kabi amallar baribir barmoq izi so'raydi. Istalgan payt o'chirib qo'yish mumkin.",
+        ).setNegativeButton("Bekor qilish", null)
+            .setPositiveButton("Tushundim, yoqish") { _, _ ->
+                authenticate("Ovoz bilan to'liq rejim", "Yoqishni tasdiqlang") { ok -> if (ok) apply(HandsFree.FULL) }
+            },
+    )
+
+    private fun apply(mode: HandsFree) {
+        val ok = runCatching {
+            stopService(Intent(this, WakeService::class.java))
+            if (mode == HandsFree.FULL) vault.allowVoice(quick) else quick.delete(Vault.VOICE)
+            if (mode == HandsFree.OFF) {
+                quick.delete("apikey")
+                quick.delete("model")
+            } else shareKey()
+            quick.write("mode", mode.id)
+        }.isSuccess
+        if (!ok) {
+            quick.delete(Vault.VOICE)
+            quick.delete("apikey")
+            runCatching { quick.write("mode", HandsFree.OFF.id) }
+            toast("Qo'lsiz rejimni yoqib bo'lmadi.")
+        }
+        // Eski xizmat mikrofonni bo'shatishi uchun.
+        main.postDelayed({
+            if (visible) WakeService.sync(this)
+            main.postDelayed({ if (vault.open) actionLabel() }, 800)
+        }, 700)
+        if (ok) toast(if (mode == HandsFree.OFF) "Qo'lsiz rejim o'chirildi." else "Yoqildi. \"Jarvis\" deb chaqirib ko'ring.")
+    }
+
+    /** Olti marta "Jarvis" va uch gap: chaqiruvni tekshirish va ovoz izi uchun. */
+    private fun teach() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), ASK_HANDS)
+            toast("Mikrofonga ruxsat bering va qayta bosing.")
+            return
+        }
+        val tasks = List(6) { "Jarvis" } + listOf(
+            "Bugun havo qanday bo'ladi va soyabon olishim kerakmi?",
+            "Ertaga ertalab soat yettida meni uyg'otib qo'y.",
+            "Mening ovozimni eslab qol, begonalarga javob berma.",
+        )
+        val clips = ArrayList<ByteArray>()
+        val step = label("", 14f, MUTED)
+        val phrase = label("", 24f, ACCENT)
+        val note = label("Tinch joyda, odatdagi ovozingizda gapiring. Telefonni har xil masofada tuting.", 14f, MUTED)
+        val rec = button("Yozish", true)
+        val box = column().apply {
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+            addView(step)
+            addView(phrase, gap(8))
+            addView(note, gap(12))
+            addView(rec, gap(16))
+        }
+        val d = AlertDialog.Builder(this, dialogStyle()).setTitle("Ovozimni o'rgatish").setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Bekor qilish", null).setCancelable(false).create()
+        fun next() {
+            step.text = "${clips.size + 1} / ${tasks.size}"
+            phrase.text = tasks[clips.size]
+            rec.text = "Yozish"
+            rec.isEnabled = true
+        }
+        show(d)
+        next()
+        val s = session.get()
+        rec.setOnClickListener {
+            rec.isEnabled = false
+            rec.text = "Ayting…"
+            Ears.hold = true
+            var top = 0f
+            val r = Recorder(if (clips.size < 6) 2 else 5) { if (it > top) top = it }
+            recorder = r
+            main.postDelayed({
+                if (recorder === r && s == session.get()) r.start { pcm ->
+                    main.post {
+                        if (recorder !== r) return@post
+                        recorder = null
+                        actionLabel()
+                        if (s != session.get() || !d.isShowing) return@post
+                        if (pcm == null || top < .35f) {
+                            note.text = "Yaxshi eshitilmadi. Tugmani bosib, darhol gapiring."
+                            next()
+                        } else {
+                            clips += pcm
+                            note.text = "Qabul qilindi."
+                            if (clips.size < tasks.size) next() else {
+                                rec.text = "Hisoblanmoqda…"
+                                learn(clips, d, note, s)
+                            }
+                        }
+                    }
+                }
+            }, 250)
+        }
+        d.setOnDismissListener {
+            dialogs.remove(d)
+            recorder?.cancel()
+            recorder = null
+            if (vault.open) actionLabel()
+        }
+    }
+
+    private fun learn(clips: List<ByteArray>, d: Dialog, note: TextView, s: Int) = worker.execute {
+        val r = runCatching {
+            Voice(this).use { v ->
+                val pcm = clips.map(Voice::shorts)
+                val prints = listOf(pcm[0] + pcm[1] + pcm[2], pcm[3] + pcm[4] + pcm[5]).map(v.print::of) + pcm.drop(6).map(v.print::of)
+                val mean = VoicePrint.average(prints)
+                if (prints.minOf { VoicePrint.likeness(mean, it) } < .55f) throw ModelException("Yozuvlar bir-biriga o'xshamadi: shovqin yoki boshqa ovoz aralashgan. Tinchroq joyda qaytaring.")
+                val scores = pcm.take(6).map(v.detector::best).sorted()
+                // Talaffuzingiz modelga notanishroq bo'lsa, sezgirlik oshiriladi, lekin chegaradan pastga tushmaydi.
+                val limit = minOf(Voice.WAKE, scores[1] - .5f).coerceAtLeast(Voice.WAKE_MIN)
+                quick.write("print", Voice.pack(mean))
+                quick.write("wake", limit.toString())
+                scores.count { it > limit }
+            }
+        }
+        main.post {
+            if (s != session.get() || !d.isShowing) return@post
+            r.fold({ n ->
+                d.dismiss()
+                show(
+                    dialog("Ovozingiz saqlandi", "\"Jarvis\" so'zi 6 tadan $n tasida tanildi." + if (n < 4) " Bu kam: aniqroq aytib, qayta o'rgatib ko'ring." else "")
+                        .setPositiveButton("Davom etish") { _, _ -> handsFree() },
+                )
+            }, { e ->
+                note.text = (e as? ModelException)?.message ?: "Ovoz modelini ishga tushirib bo'lmadi (${e.javaClass.simpleName})."
+            })
         }
     }
 
@@ -856,12 +1185,27 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- ko'rinish
 
     private fun build(): View {
+        window.insetsController?.setSystemBarsAppearance(if (look.light) LIGHT_BARS else 0, LIGHT_BARS)
+        lockHud = HudView(this, look).apply {
+            mood = Mood.LOCKED
+            setOnClickListener { lockButton.performClick() }
+            contentDescription = "Ochish"
+        }
+        hud = HudView(this, look).apply {
+            setOnClickListener { action() }
+            contentDescription = "Gapirish yoki to'xtatish"
+        }
+        hudText = label("", 13f, MUTED).apply {
+            gravity = Gravity.CENTER
+            if (look.mono) typeface = Typeface.MONOSPACE
+        }
         lockText = label("", 16f, MUTED).apply { gravity = Gravity.CENTER }
         lockButton = button("Ochish", true)
         lockView = column().apply {
             gravity = Gravity.CENTER
             setPadding(dp(32), dp(32), dp(32), dp(32))
-            addView(label("JARVIS", 34f, ACCENT).apply { letterSpacing = 0.3f; gravity = Gravity.CENTER })
+            addView(lockHud, LinearLayout.LayoutParams(MATCH_PARENT, dp(260)))
+            addView(title(30f).apply { letterSpacing = 0.3f; gravity = Gravity.CENTER }, gap(12))
             addView(lockText, gap(16))
             addView(lockButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(28) })
         }
@@ -869,7 +1213,7 @@ class MainActivity : Activity() {
         val top = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(20), dp(8), dp(8), dp(8))
-            addView(label("JARVIS", 20f, ACCENT).apply { letterSpacing = 0.2f }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(title(18f).apply { letterSpacing = 0.2f }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(button("Tozalash", false).apply { setOnClickListener { clearChat() } })
             addView(button("Sozlash", false).apply { setOnClickListener { if (!busy) settings() } })
         }
@@ -908,25 +1252,38 @@ class MainActivity : Activity() {
         chatView = column().apply {
             addView(top)
             addView(banner)
+            addView(hud, LinearLayout.LayoutParams(MATCH_PARENT, dp(230)))
+            addView(hudText)
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(attachment)
             addView(bottom)
         }
         return FrameLayout(this).apply {
-            setBackgroundColor(BG)
+            addView(BackView(context, look), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chatView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(lockView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            setOnApplyWindowInsetsListener { v, i ->
+            setOnApplyWindowInsetsListener { _, i ->
                 val b = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-                v.setPadding(b.left, b.top, b.right, b.bottom)
+                // Fon ekran chetigacha yetadi, faqat mazmun suriladi.
+                for (c in listOf(chatView, lockView)) c.setPadding(b.left + if (c === lockView) dp(32) else 0, b.top, b.right + if (c === lockView) dp(32) else 0, b.bottom)
+                typing = i.isVisible(WindowInsets.Type.ime())
+                sizeHud()
                 WindowInsets.CONSUMED
             }
             if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
         }
     }
 
+    /** Suhbat bor bo'lsa markaz kichrayadi, klaviatura ochilsa yashirinadi: matnga joy kerak. */
+    private fun sizeHud() {
+        val h = dp(if (typing) 0 else if (lines.isEmpty()) 280 else 150)
+        hudText.visibility = if (typing) View.GONE else View.VISIBLE
+        if (hud.layoutParams.height != h) hud.layoutParams = hud.layoutParams.apply { height = h }
+    }
+
     private fun refresh() {
         if (!vault.open) return
+        sizeHud()
         banner.visibility = if (conversation.tainted) View.VISIBLE else View.GONE
         val s = shared
         attachment.visibility = if (s == null) View.GONE else View.VISIBLE
@@ -942,7 +1299,6 @@ class MainActivity : Activity() {
             },
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
         )
-        if (busy) list.addView(label("Jarvis o'ylayapti…", 14f, MUTED), gap(10))
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
@@ -951,7 +1307,7 @@ class MainActivity : Activity() {
         else -> label(l.text, 16f, TEXT).apply {
             setTextIsSelectable(true)
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = round(if (l.who == ME) MINE else CARD, 16)
+            background = round(if (l.who == ME) MINE else CARD, look.corner)
         }
     }
 
@@ -963,7 +1319,15 @@ class MainActivity : Activity() {
         } else if (l.who == BOT) marginEnd = dp(24)
     }
 
-    private fun dialog(title: String, message: String) = AlertDialog.Builder(this).setTitle(title).setMessage(message)
+    private fun dialogStyle() = when (look.id) {
+        "samarqand" -> R.style.Dialog_Samarqand
+        "koinot" -> R.style.Dialog_Koinot
+        "chogh" -> R.style.Dialog_Chogh
+        "kunduz" -> R.style.Dialog_Kunduz
+        else -> R.style.Dialog_Gologramma
+    }
+
+    private fun dialog(title: String, message: String) = AlertDialog.Builder(this, dialogStyle()).setTitle(title).setMessage(message)
 
     private fun show(b: AlertDialog.Builder) = show(b.create())
 
@@ -984,14 +1348,18 @@ class MainActivity : Activity() {
         setLineSpacing(0f, 1.15f)
     }
 
+    private fun title(size: Float) = label("JARVIS", size, ACCENT).apply {
+        typeface = Typeface.create(if (look.mono) Typeface.MONOSPACE else Typeface.DEFAULT, Typeface.BOLD)
+    }
+
     private fun button(t: String, filled: Boolean) = Button(this).apply {
         text = t
         isAllCaps = false
         stateListAnimator = null
         minHeight = dp(48)
         setPadding(dp(14), 0, dp(14), 0)
-        background = round(if (filled) ACCENT else Color.TRANSPARENT, 24)
-        setTextColor(if (filled) BG else ACCENT)
+        background = round(if (filled) ACCENT else Color.TRANSPARENT, look.corner + 7)
+        setTextColor(if (!filled) ACCENT else if (look.light) CARD else BG)
         filterTouchesWhenObscured = true
     }
 
@@ -1001,7 +1369,7 @@ class MainActivity : Activity() {
         setTextColor(TEXT)
         setHintTextColor(MUTED)
         setPadding(dp(16), dp(12), dp(16), dp(12))
-        background = round(CARD, 24)
+        background = round(CARD, look.corner + 7)
         // Klaviatura yozilganlarni o'rganmasin, avtomatik to'ldirish xizmati ko'rmasin.
         imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -1028,12 +1396,7 @@ class MainActivity : Activity() {
         const val ASK_CONTACTS = 4
         const val OPEN_FILE = 3
         val KEY = Regex("[A-Za-z0-9_.-]{20,300}")
-        val BG = Color.parseColor("#07111A")
-        val CARD = Color.parseColor("#12222F")
-        val MINE = Color.parseColor("#0E4753")
-        val TEXT = Color.parseColor("#EAF4F8")
-        val MUTED = Color.parseColor("#93AAB8")
-        val ACCENT = Color.parseColor("#4FD8EB")
-        val WARN = Color.parseColor("#FFC46B")
+        const val ASK_HANDS = 5
+        const val LIGHT_BARS = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
     }
 }

@@ -1,6 +1,6 @@
 # Jarvis: shaxsiy Android yordamchi
 
-Matnli va ovozli suhbat, telefon amallari (budilnik, taymer, taqvim, qo'ng'iroq, SMS, ilova, xarita, chiroq, ovoz), shifrlangan xotira, parolli zaxira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
+Matnli va ovozli suhbat, "Jarvis" deb chaqirish, egasining ovozini tanish, beshta ko'rinish, telefon amallari (budilnik, taymer, taqvim, qo'ng'iroq, SMS, ilova, xarita, chiroq, ovoz), shifrlangan xotira, parolli zaxira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
 
 ## O'rnatish
 
@@ -18,12 +18,22 @@ Matnli va ovozli suhbat, telefon amallari (budilnik, taymer, taqvim, qo'ng'iroq,
 | Telefon o'g'irlansa | AES-256-GCM. Kalit Android Keystore'da, faqat barmoq izi yoki ekran qulfidan keyin ishlaydi. Ilovadan chiqilsa, darhol qulflanadi | `app/Vault.kt` |
 | Tarmoqni tinglash | Bitta manzil, faqat HTTPS, foydalanuvchi sertifikatlariga ishonilmaydi, ochiq port yo'q | `app/GeminiHttp.kt` |
 | Ekranni yozib olish, ustidan oyna chizish | `FLAG_SECURE`, Android 12+ da begona oynalar yashiriladi | `app/MainActivity.kt` |
-| Zararli kutubxona | Ilovada tashqi kutubxona yo'q (Kotlin standart kutubxonasidan tashqari) | `app/build.gradle.kts` |
+| Zararli kutubxona | Bitta tashqi kutubxona: ONNX Runtime (Microsoft), telefondagi ovoz modellari uchun | `app/build.gradle.kts` |
 | O'zboshimcha qo'ng'iroq yoki SMS | Ilovada bunday ruxsat yo'q. Oyna tayyorlanadi, tugmani foydalanuvchi bosadi. `*` va `#` li xizmat kodlari bloklangan | `core/Phone.kt` |
 | Kontaktlar tarqalishi | Ism telefonning o'zida qidiriladi, ro'yxat va raqamlar modelga berilmaydi | `core/Names.kt`, `app/AndroidPhone.kt` |
-| Ovoz yashirin yozilishi | Mikrofon faqat "Gapirish" va "Tugatish" orasida ishlaydi, ko'pi bilan 60 soniya. Yozuv faylga tushmaydi, qulflansa o'chadi | `app/Audio.kt` |
+| Ovoz yashirin yozilishi | Odatda mikrofon faqat "Gapirish" va "Tugatish" orasida ishlaydi. Qo'lsiz rejim yoqilsa doim tinglaydi, lekin "Jarvis" deyilmaguncha va ovoz tanilmaguncha hech narsa yuborilmaydi. Yozuv faylga tushmaydi, qulflansa o'chadi | `app/Audio.kt` |
 | Telefon yo'qolishi | Parol bilan shifrlangan zaxira (AES-256-GCM, PBKDF2 600 000) | `core/Backup.kt` |
-| Ruxsatlar sezilmay ko'payishi | CI oltita ruxsatdan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
+| Ruxsatlar sezilmay ko'payishi | CI ro'yxatdagidan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
+
+## Qo'lsiz rejim
+
+| Rejim | Jarvis qulflangan paytda | Narxi |
+|---|---|---|
+| O'chiq | hech narsa | |
+| Cheklangan | savol-javob, chiroq, ovoz, batareya | Gemini kaliti barmoq izisiz ochiladigan, kuchsizroq omborda ham turadi |
+| Ovoz bilan to'liq | eslatma va kontaktlar ham | ma'lumot kaliti ham o'sha omborda; ovoz yozuvi yoki nusxasi bilan aldash mumkin |
+
+Ovoz izi filtr, qulf emas. Barmoq izi talab qiladigan amallar ovoz bilan hech qaysi rejimda bajarilmaydi (`core/Ears.kt`, `HandsFree`). Android fondagi ilovaga oyna ochishni taqiqlaydi, shuning uchun qo'ng'iroq, SMS va budilnik bildirishnoma orqali bir bosish bilan ochiladi. Telefon qayta yoqilgach, ilovani bir marta ochish kerak.
 
 ## Nimadan himoya qilmaydi
 

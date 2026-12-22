@@ -12,7 +12,8 @@ android {
         minSdk = 30
         targetSdk = 36
         versionCode = providers.gradleProperty("build").orNull?.toInt() ?: 1
-        versionName = "0.3.$versionCode"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        versionName = "0.4.$versionCode"
     }
 
     compileOptions {
@@ -27,6 +28,11 @@ android {
         }
     }
 
+    packaging {
+        // APK kichikroq bo'ladi, yuklab olish osonroq.
+        jniLibs.useLegacyPackaging = true
+    }
+
     lint {
         abortOnError = true
         disable += setOf("SetTextI18n", "HardcodedText")
@@ -34,6 +40,7 @@ android {
 }
 
 dependencies {
-    // Tashqi kutubxona qo'shilmaydi: har biri ishonchni kengaytiradi.
     implementation(project(":core"))
+    // Yagona tashqi kutubxona: chaqiruv so'zi va ovoz izini telefonning o'zida hisoblash uchun (Microsoft, MIT).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
 }
