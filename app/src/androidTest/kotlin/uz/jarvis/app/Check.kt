@@ -211,7 +211,7 @@ class Check : Instrumentation() {
         press("Tushundim, yoqish")
         Thread.sleep(2000)
         pin()
-        Thread.sleep(2500)
+        for (i in 0 until 40) if (Quick(targetContext).text("mode") == "full") break else Thread.sleep(250)
         check(Quick(targetContext).text("mode") == "full") { "rejim: ${Quick(targetContext).text("mode")}" }
         listening()
         val v = Vault(targetContext)
@@ -326,11 +326,18 @@ class Check : Instrumentation() {
     private fun shell(c: String) = ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand(c)).use { String(it.readBytes()) }
 
     private fun pin() {
-        Thread.sleep(1500)
-        shell("input text 1234")
-        Thread.sleep(400)
-        shell("input keyevent KEYCODE_ENTER")
-        Thread.sleep(1500)
+        // Tizim oynasi ochilganda ilovaning hech bir oynasida fokus qolmaydi.
+        fun focused() = ui { WindowInspector.getGlobalWindowViews().any { it.hasWindowFocus() } }
+        for (n in 1..3) {
+            for (i in 0 until 48) if (!focused()) break else Thread.sleep(250)
+            Thread.sleep(2000)
+            if (focused()) break
+            shell("input text 1234")
+            Thread.sleep(600)
+            shell("input keyevent KEYCODE_ENTER")
+            for (i in 0 until 40) if (focused()) return else Thread.sleep(250)
+        }
+        check(focused()) { "PIN oynasi yopilmadi" }
     }
 
     /** Kesilgan matn, ekrandan chiqqan yoki bosish qiyin bo'lgan tugma: xato. */

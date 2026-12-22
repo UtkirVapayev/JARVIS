@@ -997,6 +997,7 @@ class MainActivity : Activity() {
         val strict = CheckBox(this).apply {
             text = "Ovozni qattiqroq tekshirish (begona kamroq o'tadi, sizni ham ba'zan tanimasligi mumkin)"
             textSize = 14f
+            minHeight = dp(48)
             setTextColor(TEXT)
             isChecked = quick.text("strict") == "1"
         }
