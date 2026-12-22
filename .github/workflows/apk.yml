@@ -1,0 +1,80 @@
+name: APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk
+  cancel-in-progress: false
+
+jobs:
+  # Imzo kaliti bu ishga berilmaydi: Gradle va plaginlar uni ko'ra olmaydi.
+  yigish:
+    name: Test va yig'ish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Har bir amal aniq commit'ga bog'langan: teg almashtirilsa ham, kod o'zgarmaydi.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.6.0"
+          cache-disabled: true
+      - name: Himoya va moslik testlari
+        run: gradle --no-daemon :core:test
+      - name: Lint va yig'ish
+        run: gradle --no-daemon :app:lintRelease :app:assembleRelease -Pbuild="$GITHUB_RUN_NUMBER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imzosiz-ornatilmaydi
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  imzo:
+    name: Imzolash
+    needs: yigish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # faqat birinchi marta shifrlangan kalitni saqlash uchun
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+    steps:
+      - name: Imzo paroli kiritilganmi
+        run: |
+          if [ "${#KEYSTORE_PASSWORD}" -lt 24 ]; then
+            echo "::error::KEYSTORE_PASSWORD yo'q yoki 24 belgidan qisqa. Settings > Secrets and variables > Actions bo'limida kiriting (README'ga qarang)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0 # kalit avval bo'lganmi: butun tarixdan tekshiriladi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: imzosiz-ornatilmaydi
+          path: unsigned
+      - name: Doimiy imzo kaliti
+        run: bash signing/key.sh "$RUNNER_TEMP/jarvis.p12"
+      - name: Imzolash va nazorat
+        run: bash signing/sign.sh "$RUNNER_TEMP/jarvis.p12" unsigned/app-release-unsigned.apk "out/Jarvis-$GITHUB_RUN_NUMBER.apk"
+      - name: Kalitni o'chirish
+        if: always()
+        run: rm -f "$RUNNER_TEMP/jarvis.p12"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Jarvis
+          path: out/
+          if-no-files-found: error

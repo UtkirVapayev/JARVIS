@@ -1,0 +1,75 @@
+package uz.jarvis.app
+
+import uz.jarvis.core.Gemini
+import uz.jarvis.core.Model
+import uz.jarvis.core.ModelException
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+
+/** Ilovaning yagona tarmoq nuqtasi: bitta manzil, faqat HTTPS, yo'naltirishlarsiz. */
+class GeminiHttp(private val apiKey: String, private val model: String) : Model {
+    @Volatile private var current: HttpsURLConnection? = null
+    @Volatile private var stopped = false
+
+    fun cancel() {
+        stopped = true
+        current?.disconnect()
+    }
+
+    override fun send(requestJson: String): String {
+        if (!Gemini.validModel(model)) throw ModelException("Model nomi noto'g'ri.")
+        val c = URL("https://$HOST/v1beta/models/$model:generateContent").openConnection() as HttpsURLConnection
+        current = c
+        try {
+            if (stopped) throw IOException("to'xtatildi")
+            c.requestMethod = "POST"
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15_000
+            c.readTimeout = 90_000
+            c.useCaches = false
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            // Kalit URL'da emas, sarlavhada: manzillar jurnallarga tushishi mumkin.
+            c.setRequestProperty("x-goog-api-key", apiKey)
+            val body = requestJson.toByteArray(Charsets.UTF_8)
+            c.setFixedLengthStreamingMode(body.size)
+            c.outputStream.use { it.write(body) }
+            val code = c.responseCode
+            if (code != 200) throw ModelException(explain(code))
+            return c.inputStream.use(::readLimited)
+        } catch (e: IOException) {
+            throw ModelException("Internetga ulanib bo'lmadi. Aloqani tekshirib, qayta urinib ko'ring.")
+        } finally {
+            current = null
+            c.disconnect()
+        }
+    }
+
+    private fun readLimited(s: InputStream): String {
+        val o = ByteArrayOutputStream()
+        val b = ByteArray(16_384)
+        while (true) {
+            val n = s.read(b)
+            if (n < 0) return String(o.toByteArray(), Charsets.UTF_8)
+            o.write(b, 0, n)
+            if (o.size() > MAX) throw ModelException("Server javobi juda katta.")
+        }
+    }
+
+    private fun explain(code: Int) = when (code) {
+        400 -> "Gemini so'rovni qabul qilmadi (400). Kalit yoki model nomini Sozlamalarda tekshiring."
+        401, 403 -> "Gemini kaliti rad etildi ($code). Sozlamalarda kalitni yangilang."
+        404 -> "\"$model\" modeli topilmadi. Sozlamalarda boshqa model yozing."
+        429 -> "Gemini limiti tugadi. Birozdan keyin qayta urinib ko'ring."
+        in 500..599 -> "Gemini serverida nosozlik ($code). Birozdan keyin urinib ko'ring."
+        else -> "Kutilmagan javob ($code)."
+    }
+
+    private companion object {
+        const val HOST = "generativelanguage.googleapis.com"
+        const val MAX = 4_000_000
+    }
+}

@@ -1,0 +1,613 @@
+package uz.jarvis.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.Dialog
+import android.app.KeyguardManager
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager.Authenticators
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import uz.jarvis.core.Agent
+import uz.jarvis.core.Approver
+import uz.jarvis.core.AuditEntry
+import uz.jarvis.core.BasicTools
+import uz.jarvis.core.Cancelled
+import uz.jarvis.core.Conversation
+import uz.jarvis.core.Decision
+import uz.jarvis.core.Gemini
+import uz.jarvis.core.Json
+import uz.jarvis.core.ModelException
+import uz.jarvis.core.Notes
+import uz.jarvis.core.Outcome
+import uz.jarvis.core.Prompt
+import uz.jarvis.core.Proposal
+import uz.jarvis.core.ToolRegistry
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : Activity() {
+    private class Line(val who: String, val text: String)
+
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+
+    /** Har qulflashda oshadi. Eski ish natijasi yangi seansga tusha olmaydi. */
+    private val session = AtomicInteger()
+
+    private lateinit var vault: Vault
+    private lateinit var notes: Notes
+
+    // Faqat ochiq holatda to'ladi, faqat asosiy oqimda ishlatiladi.
+    private var conversation = Conversation()
+    private val lines = ArrayList<Line>()
+    private var shared: String? = null
+    private var busy = false
+    private var visible = false
+    private var authenticating = false
+    private var lastPromptEnd = 0L
+    private var promptCancel: CancellationSignal? = null
+    private var http: GeminiHttp? = null
+    private var pending: CompletableFuture<Boolean>? = null
+    private val dialogs = ArrayList<Dialog>()
+
+    private lateinit var lockView: LinearLayout
+    private lateinit var lockText: TextView
+    private lateinit var lockButton: Button
+    private lateinit var chatView: LinearLayout
+    private lateinit var list: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var input: EditText
+    private lateinit var send: Button
+    private lateinit var banner: TextView
+    private lateinit var attachment: TextView
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        protect(window)
+        vault = Vault(this)
+        notes = Notes({ vault.read("notes") }, { vault.write("notes", it) })
+        setContentView(build())
+        window.decorView.filterTouchesWhenObscured = true
+        showLocked("Suhbat va kalitlar shifrlangan.")
+        if (state == null) take(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+        refresh()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        // Bekor qilingan parol oynasidan qaytish yangi oynani ochib yubormasin.
+        if (!vault.open && !authenticating && SystemClock.elapsedRealtime() - lastPromptEnd > 1500) unlock()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        visible = false
+        // Parol so'rash oynasi ham bizni to'xtatishi mumkin; u tugagach qayta tekshiriladi.
+        if (!authenticating) lock()
+    }
+
+    override fun onDestroy() {
+        lock()
+        worker.shutdown()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- qulf
+
+    /** Skrinshot, ekran yozish va ustidan chizilgan oynalarga qarshi. Dialog oynalariga ham kerak. */
+    private fun protect(w: Window) {
+        w.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= 31) w.setHideOverlayWindows(true)
+    }
+
+    private fun lock() {
+        session.incrementAndGet()
+        http?.cancel()
+        http = null
+        pending?.complete(false)
+        pending = null
+        promptCancel?.cancel()
+        promptCancel = null
+        dialogs.toList().forEach { it.dismiss() }
+        dialogs.clear()
+        vault.lock()
+        conversation = Conversation()
+        lines.clear()
+        busy = false
+        input.setText("")
+        list.removeAllViews()
+        showLocked("Qulflandi.")
+    }
+
+    private fun showLocked(text: String) {
+        chatView.visibility = View.GONE
+        lockView.visibility = View.VISIBLE
+        lockText.text = text
+        lockButton.text = "Ochish"
+        lockButton.setOnClickListener { unlock() }
+        lockButton.setOnLongClickListener(null)
+    }
+
+    private fun unlock() {
+        if (authenticating) return
+        if (!getSystemService(KeyguardManager::class.java).isDeviceSecure) {
+            showLocked("Jarvis ishlashi uchun telefonda ekran qulfi (PIN, parol yoki barmoq izi) bo'lishi shart. Ma'lumotlar shu qulf bilan himoyalanadi.")
+            lockButton.text = "Ekran qulfini o'rnatish"
+            lockButton.setOnClickListener { startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS)) }
+            return
+        }
+        authenticate("Jarvis", "Shifrlangan suhbatni ochish") { ok ->
+            if (!ok) return@authenticate
+            val s = session.get()
+            worker.execute {
+                val result = runCatching {
+                    vault.unlock()
+                    if (s != session.get()) {
+                        // Ochilayotganda ilovadan chiqib ketilgan: kalit xotirada qolmasin.
+                        vault.lock()
+                        throw Cancelled()
+                    }
+                    val c = vault.read("chat")?.let(Conversation::fromJson) ?: Conversation()
+                    val l = vault.read("lines")?.let(::parseLines) ?: emptyList()
+                    c to l
+                }
+                main.post {
+                    if (s != session.get()) return@post
+                    result.fold({ (c, l) ->
+                        conversation = c
+                        lines.clear()
+                        lines.addAll(l)
+                        lockView.visibility = View.GONE
+                        chatView.visibility = View.VISIBLE
+                        refresh()
+                        if (runCatching { vault.read("apikey") }.getOrNull() == null) settings()
+                    }, { e ->
+                        vault.lock()
+                        damaged(e is VaultLost)
+                    })
+                }
+            }
+        }
+    }
+
+    private fun damaged(lost: Boolean) {
+        showLocked(
+            if (lost) "Ekran qulfi o'chirilgan yoki almashtirilgani uchun eski kalit yo'q qilindi. Eski ma'lumotni ochib bo'lmaydi."
+            else "Omborni ochib bo'lmadi. Qayta urinib ko'ring; takrorlansa, tugmani uzoq bosib, uni tozalash mumkin.",
+        )
+        if (lost) {
+            lockButton.text = "Tozalab, yangidan boshlash"
+            lockButton.setOnClickListener { confirmWipe() }
+        } else lockButton.setOnLongClickListener { confirmWipe(); true }
+    }
+
+    private fun confirmWipe() = show(
+        dialog("Hammasi o'chirilsinmi?", "Kalit, suhbat va eslatmalar o'chadi. Ortga qaytarib bo'lmaydi.")
+            .setNegativeButton("Yo'q", null)
+            .setPositiveButton("O'chirish") { _, _ ->
+                lock()
+                vault.wipe()
+                showLocked("Tozalandi.")
+            },
+    )
+
+    private fun authenticate(title: String, text: String, done: (Boolean) -> Unit) {
+        authenticating = true
+        val s = session.get()
+        val signal = CancellationSignal()
+        promptCancel = signal
+        fun finish(ok: Boolean) {
+            if (!authenticating) return
+            authenticating = false
+            lastPromptEnd = SystemClock.elapsedRealtime()
+            if (promptCancel === signal) promptCancel = null
+            done(ok && s == session.get())
+            // Autentifikatsiya paytida ilovadan chiqib ketilgan bo'lsa, ochiq qolmasin.
+            main.postDelayed({ if (!visible && !authenticating) lock() }, 1000)
+        }
+        val p = BiometricPrompt.Builder(this)
+            .setTitle(title)
+            .setDescription(text)
+            .setConfirmationRequired(true)
+            .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG or Authenticators.DEVICE_CREDENTIAL)
+            .build()
+        try {
+            p.authenticate(signal, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) = finish(true)
+                override fun onAuthenticationError(code: Int, message: CharSequence) = finish(false)
+            })
+        } catch (e: RuntimeException) {
+            finish(false)
+        }
+    }
+
+    // ---------------------------------------------------------------- suhbat
+
+    private fun take(i: Intent?) {
+        if (i?.action != Intent.ACTION_SEND) return
+        val t = runCatching { i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() }.getOrNull()
+        shared = t?.take(MAX_SHARED)?.ifBlank { null }
+    }
+
+    private fun submit() {
+        val text = input.text.toString().trim()
+        val extra = shared
+        if (busy || !vault.open || text.isEmpty() && extra == null) return
+        val key = runCatching { vault.read("apikey") }.getOrNull()
+        if (key == null) {
+            settings()
+            return
+        }
+        val question = text.ifEmpty { "Bu matnni qisqacha tushuntir." }
+        val before = conversation
+        val s = session.get()
+        val client = GeminiHttp(key, model())
+        http = client
+        busy = true
+        shared = null
+        input.setText("")
+        add(Line(ME, if (extra == null) question else "$question\n\n[Ulashilgan matn, ${extra.length} belgi]"))
+        refresh()
+
+        worker.execute {
+            val agent = Agent(
+                client,
+                ToolRegistry(BasicTools.notes(notes)),
+                Approver { p -> ask(p, s) },
+                { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV"))) },
+                { e -> main.post { if (s == session.get()) record(e) } },
+                { s != session.get() },
+            )
+            val r = runCatching { agent.turn(before, question, extra) }
+            main.post {
+                if (s != session.get()) return@post
+                busy = false
+                http = null
+                r.fold({
+                    conversation = it.conversation
+                    add(Line(BOT, it.text))
+                    save()
+                }, { e ->
+                    if (e !is Cancelled) add(Line(SYS, (e as? ModelException)?.message ?: "Kutilmagan xato (${e.javaClass.simpleName})."))
+                    // Yuborilmagan savol yo'qolmasin.
+                    if (input.text.isEmpty()) input.setText(text)
+                    if (shared == null) shared = extra
+                })
+                refresh()
+            }
+        }
+    }
+
+    /** Ishchi oqimda chaqiriladi va javobni kutadi. Vaqt o'tsa: rad. */
+    private fun ask(p: Proposal, s: Int): Boolean {
+        val answer = CompletableFuture<Boolean>()
+        main.post {
+            if (s != session.get() || isFinishing) answer.complete(false) else {
+                pending = answer
+                approval(p, answer)
+            }
+        }
+        return try {
+            answer.get(90, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            answer.complete(false)
+            false
+        } finally {
+            main.post { if (pending === answer) pending = null }
+        }
+    }
+
+    private fun approval(p: Proposal, answer: CompletableFuture<Boolean>) {
+        val strong = p.decision == Decision.BIOMETRIC
+        val body = buildString {
+            for ((k, v) in p.details) append(k).append(":\n").append(v).append("\n\n")
+            if (p.tainted) append("⚠ Suhbatda boshqa ilovadan kelgan matn bor. Bu amalni o'zingiz so'raganingizga ishonch hosil qiling.")
+        }.trim()
+        val d = dialog(p.title, body)
+            .setCancelable(false)
+            .setNegativeButton("Rad etish") { _, _ -> answer.complete(false) }
+            .setPositiveButton(if (strong) "Barmoq izi bilan tasdiqlash" else "Tasdiqlash", null)
+            .create()
+        show(d)
+        answer.whenComplete { _, _ -> main.post { d.dismiss() } }
+        val yes = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        yes.filterTouchesWhenObscured = true
+        // Yozib turgan barmoq tasodifan bosib yubormasin.
+        yes.isEnabled = false
+        main.postDelayed({ yes.isEnabled = true }, 700)
+        yes.setOnClickListener {
+            if (!strong) answer.complete(true)
+            else authenticate(p.title, "Amalni tasdiqlash") { ok -> if (ok) answer.complete(true) }
+        }
+    }
+
+    private fun record(e: AuditEntry) {
+        val how = when (e.outcome) {
+            Outcome.DONE -> "bajarildi"
+            Outcome.DENIED -> "rad etildi"
+            Outcome.REJECTED -> "himoya to'xtatdi"
+            Outcome.FAILED -> "xato"
+        }
+        add(Line(SYS, "${e.title}: $how"))
+        refresh()
+    }
+
+    private fun add(l: Line) {
+        lines.add(l)
+        while (lines.size > MAX_LINES) lines.removeAt(0)
+    }
+
+    private fun save() {
+        val ok = runCatching {
+            vault.write("chat", conversation.toJson())
+            vault.write("lines", Json.write(lines.map { mapOf("w" to it.who, "t" to it.text) }))
+        }.isSuccess
+        if (!ok) add(Line(SYS, "Suhbatni saqlab bo'lmadi."))
+    }
+
+    private fun parseLines(s: String): List<Line> =
+        (Json.parse(s) as List<*>).map { it as Map<*, *> }.map { Line(it["w"] as String, it["t"] as String) }
+
+    private fun model() = runCatching { vault.read("model") }.getOrNull() ?: DEFAULT_MODEL
+
+    // ---------------------------------------------------------------- sozlamalar
+
+    private fun settings() {
+        val hasKey = runCatching { vault.read("apikey") }.getOrNull() != null
+        val key = field(if (hasKey) "Kalit saqlangan. Almashtirish uchun yozing" else "Gemini API kaliti")
+        key.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        val name = field("Model")
+        name.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        name.setText(model())
+        val problem = label("", 14f, WARN)
+        val box = column().apply {
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(label("Kalitni aistudio.google.com saytida olasiz. U shu telefonda shifrlab saqlanadi va faqat Google serveriga yuboriladi. Bepul tarifda Google yozganlaringizdan xizmatini yaxshilash uchun foydalanishi mumkin.", 14f, MUTED))
+            addView(key, gap(12))
+            addView(name, gap(12))
+            addView(problem, gap(8))
+        }
+        val d = AlertDialog.Builder(this)
+            .setTitle("Sozlamalar")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Saqlash", null)
+            .setNegativeButton("Yopish", null)
+            .setNeutralButton("Hammasini o'chirish") { _, _ -> confirmWipe() }
+            .create()
+        show(d)
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val k = key.text.toString().trim()
+            val m = name.text.toString().trim()
+            when {
+                k.isNotEmpty() && !KEY.matches(k) -> problem.text = "Kalit to'liq nusxalanmaganga o'xshaydi."
+                k.isEmpty() && !hasKey -> problem.text = "Kalitni kiriting."
+                !Gemini.validModel(m) -> problem.text = "Model nomi noto'g'ri."
+                else -> {
+                    val ok = runCatching {
+                        if (k.isNotEmpty()) vault.write("apikey", k)
+                        vault.write("model", m)
+                    }.isSuccess
+                    if (ok) d.dismiss() else problem.text = "Saqlab bo'lmadi."
+                }
+            }
+        }
+    }
+
+    private fun clearChat() {
+        if (busy) return
+        show(
+            dialog("Suhbat tozalansinmi?", "Eslatmalar saqlanib qoladi.")
+                .setNegativeButton("Yo'q", null)
+                .setPositiveButton("Tozalash") { _, _ ->
+                    conversation = Conversation()
+                    lines.clear()
+                    save()
+                    refresh()
+                },
+        )
+    }
+
+    // ---------------------------------------------------------------- ko'rinish
+
+    private fun build(): View {
+        lockText = label("", 16f, MUTED).apply { gravity = Gravity.CENTER }
+        lockButton = button("Ochish", true)
+        lockView = column().apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+            addView(label("JARVIS", 34f, ACCENT).apply { letterSpacing = 0.3f; gravity = Gravity.CENTER })
+            addView(lockText, gap(16))
+            addView(lockButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(28) })
+        }
+
+        val top = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(8), dp(8), dp(8))
+            addView(label("JARVIS", 20f, ACCENT).apply { letterSpacing = 0.2f }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(button("Tozalash", false).apply { setOnClickListener { clearChat() } })
+            addView(button("Sozlash", false).apply { setOnClickListener { if (!busy) settings() } })
+        }
+        banner = label("Suhbatda boshqa ilovadan kelgan matn bor. Tasdiq kuchaytirilgan; bekor qilish uchun suhbatni tozalang.", 13f, WARN).apply {
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        list = column().apply { setPadding(dp(16), dp(8), dp(16), dp(16)) }
+        scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(list)
+        }
+        attachment = label("", 13f, ACCENT).apply {
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            setOnClickListener {
+                shared = null
+                refresh()
+            }
+        }
+        input = field("Xabar yozing").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 5
+            filters = arrayOf(InputFilter.LengthFilter(8000))
+        }
+        send = button("Yuborish", true).apply { setOnClickListener { submit() } }
+        val bottom = LinearLayout(this).apply {
+            gravity = Gravity.BOTTOM
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            addView(send)
+        }
+        chatView = column().apply {
+            addView(top)
+            addView(banner)
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(attachment)
+            addView(bottom)
+        }
+        return FrameLayout(this).apply {
+            setBackgroundColor(BG)
+            addView(chatView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(lockView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            setOnApplyWindowInsetsListener { v, i ->
+                val b = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                v.setPadding(b.left, b.top, b.right, b.bottom)
+                WindowInsets.CONSUMED
+            }
+            if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
+        }
+    }
+
+    private fun refresh() {
+        if (!vault.open) return
+        banner.visibility = if (conversation.tainted) View.VISIBLE else View.GONE
+        val s = shared
+        attachment.visibility = if (s == null) View.GONE else View.VISIBLE
+        attachment.text = if (s == null) "" else "Ulashilgan matn qo'shiladi: ${s.length} belgi. Olib tashlash uchun bosing."
+        send.isEnabled = !busy
+        send.alpha = if (busy) 0.4f else 1f
+        list.removeAllViews()
+        if (lines.isEmpty()) list.addView(label("Salom. Savol bering yoki \"… eslab qol\" deng.\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
+        for (l in lines) list.addView(bubble(l), bubbleParams(l))
+        if (busy) list.addView(label("Jarvis o'ylayapti…", 14f, MUTED), gap(10))
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun bubble(l: Line): TextView = when (l.who) {
+        SYS -> label(l.text, 13f, MUTED).apply { gravity = Gravity.CENTER }
+        else -> label(l.text, 16f, TEXT).apply {
+            setTextIsSelectable(true)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = round(if (l.who == ME) MINE else CARD, 16)
+        }
+    }
+
+    private fun bubbleParams(l: Line) = LinearLayout.LayoutParams(if (l.who == SYS) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT).apply {
+        topMargin = dp(10)
+        if (l.who == ME) {
+            gravity = Gravity.END
+            marginStart = dp(48)
+        } else if (l.who == BOT) marginEnd = dp(24)
+    }
+
+    private fun dialog(title: String, message: String) = AlertDialog.Builder(this).setTitle(title).setMessage(message)
+
+    private fun show(b: AlertDialog.Builder) = show(b.create())
+
+    private fun show(d: Dialog) {
+        d.window?.let(::protect)
+        d.setOnDismissListener { dialogs.remove(d) }
+        dialogs.add(d)
+        d.show()
+        d.window?.decorView?.filterTouchesWhenObscured = true
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+        text = t
+        textSize = size
+        setTextColor(color)
+        setLineSpacing(0f, 1.15f)
+    }
+
+    private fun button(t: String, filled: Boolean) = Button(this).apply {
+        text = t
+        isAllCaps = false
+        stateListAnimator = null
+        minHeight = dp(48)
+        setPadding(dp(14), 0, dp(14), 0)
+        background = round(if (filled) ACCENT else Color.TRANSPARENT, 24)
+        setTextColor(if (filled) BG else ACCENT)
+        filterTouchesWhenObscured = true
+    }
+
+    private fun field(h: String) = EditText(this).apply {
+        hint = h
+        textSize = 16f
+        setTextColor(TEXT)
+        setHintTextColor(MUTED)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = round(CARD, 24)
+        // Klaviatura yozilganlarni o'rganmasin, avtomatik to'ldirish xizmati ko'rmasin.
+        imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+
+    private fun round(color: Int, r: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(r).toFloat()
+    }
+
+    private fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(top) }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private companion object {
+        const val ME = "me"
+        const val BOT = "bot"
+        const val SYS = "sys"
+        const val DEFAULT_MODEL = "gemini-3.8-flash"
+        const val MAX_SHARED = 20_000
+        const val MAX_LINES = 200
+        val KEY = Regex("[A-Za-z0-9_.-]{20,300}")
+        val BG = Color.parseColor("#07111A")
+        val CARD = Color.parseColor("#12222F")
+        val MINE = Color.parseColor("#0E4753")
+        val TEXT = Color.parseColor("#EAF4F8")
+        val MUTED = Color.parseColor("#93AAB8")
+        val ACCENT = Color.parseColor("#4FD8EB")
+        val WARN = Color.parseColor("#FFC46B")
+    }
+}
