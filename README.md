@@ -1,6 +1,6 @@
 # Jarvis: shaxsiy Android yordamchi
 
-1-bosqich: matnli suhbat, shifrlangan xotira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
+Matnli va ovozli suhbat, shifrlangan xotira, parolli zaxira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
 
 ## O'rnatish
 
@@ -19,11 +19,13 @@
 | Tarmoqni tinglash | Bitta manzil, faqat HTTPS, foydalanuvchi sertifikatlariga ishonilmaydi, ochiq port yo'q | `app/GeminiHttp.kt` |
 | Ekranni yozib olish, ustidan oyna chizish | `FLAG_SECURE`, Android 12+ da begona oynalar yashiriladi | `app/MainActivity.kt` |
 | Zararli kutubxona | Ilovada tashqi kutubxona yo'q (Kotlin standart kutubxonasidan tashqari) | `app/build.gradle.kts` |
-| Ruxsatlar sezilmay ko'payishi | CI uchta ruxsatdan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
+| Ovoz yashirin yozilishi | Mikrofon faqat "Gapirish" va "Tugatish" orasida ishlaydi, ko'pi bilan 60 soniya. Yozuv faylga tushmaydi, qulflansa o'chadi | `app/Audio.kt` |
+| Telefon yo'qolishi | Parol bilan shifrlangan zaxira (AES-256-GCM, PBKDF2 600 000) | `core/Backup.kt` |
+| Ruxsatlar sezilmay ko'payishi | CI to'rtta ruxsatdan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
 
 ## Nimadan himoya qilmaydi
 
-- Yozganlaringiz va qidirilgan eslatmalar javob olish uchun Google serveriga boradi.
+- Yozganlaringiz, ovozingiz va qidirilgan eslatmalar javob olish uchun Google serveriga boradi.
 - Root qilingan yoki virus tizim darajasida o'rnashgan telefonda hech bir ilova to'liq himoya bera olmaydi.
 - AI noto'g'ri ma'lumot aytishi mumkin.
 - Ekran qulfini olib tashlasangiz, shifrlash kaliti yo'qoladi va eski ma'lumotni tiklab bo'lmaydi.
@@ -47,7 +49,7 @@ Keyin **Actions → APK → Run workflow**. Birinchi ishda imzo kaliti yaratilad
 
 **Parolni parol menejerida saqlang va o'zgartirmang.** GitHub uni qayta ko'rsatmaydi; yo'qolsa, eski ilova ustidan yangilab bo'lmaydi. `signing/` papkasini o'chirmang.
 
-Ilovani telefondan o'chirsangiz yoki ekran qulfini butunlay olib tashlasangiz, ma'lumot baribir yo'qoladi.
+Ilovani telefondan o'chirsangiz, ekran qulfini butunlay olib tashlasangiz yoki telefon yo'qolsa, faqat zaxira nusxa qutqaradi: **Sozlash → Zaxira nusxa olish**.
 
 ## Qo'lda sinash ro'yxati
 
@@ -57,4 +59,6 @@ Ilovani telefondan o'chirsangiz yoki ekran qulfini butunlay olib tashlasangiz, m
 - [ ] Brauzerdan matn ulashilgach, eslatma saqlash barmoq izi so'raydi.
 - [ ] Skrinshot olinmaydi.
 - [ ] Yangi versiya eskisining ustidan o'rnatiladi va eslatmalar joyida qoladi.
+- [ ] "Gapirish" → savol → "Tugatish": gap o'zbekcha to'g'ri yoziladi va javob ovozda o'qiladi.
+- [ ] Zaxira olinadi; "Zaxiradan tiklash" noto'g'ri parolni rad etadi, to'g'risida eslatmalarni qaytaradi.
 - [ ] Internet o'chiq bo'lsa, tushunarli xabar chiqadi va savol yo'qolmaydi.

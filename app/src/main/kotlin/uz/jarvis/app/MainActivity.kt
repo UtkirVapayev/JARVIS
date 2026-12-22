@@ -1,14 +1,17 @@
 package uz.jarvis.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.KeyguardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -16,8 +19,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -32,21 +37,28 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import uz.jarvis.core.Agent
 import uz.jarvis.core.Approver
 import uz.jarvis.core.AuditEntry
+import uz.jarvis.core.Backup
+import uz.jarvis.core.BackupException
 import uz.jarvis.core.BasicTools
 import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Conversation
 import uz.jarvis.core.Decision
 import uz.jarvis.core.Gemini
 import uz.jarvis.core.Json
+import uz.jarvis.core.Model
 import uz.jarvis.core.ModelException
 import uz.jarvis.core.Notes
 import uz.jarvis.core.Outcome
 import uz.jarvis.core.Prompt
 import uz.jarvis.core.Proposal
+import uz.jarvis.core.Speech
 import uz.jarvis.core.ToolRegistry
+import uz.jarvis.core.Wav
+import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
@@ -59,6 +71,9 @@ class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+
+    /** Ovoz alohida oqimda: javob o'qilayotganda yangi savol kutib qolmaydi. */
+    private val voice = Executors.newSingleThreadExecutor()
 
     /** Har qulflashda oshadi. Eski ish natijasi yangi seansga tusha olmaydi. */
     private val session = AtomicInteger()
@@ -76,6 +91,15 @@ class MainActivity : Activity() {
     private var lastPromptEnd = 0L
     private var promptCancel: CancellationSignal? = null
     private var http: GeminiHttp? = null
+    private var recorder: Recorder? = null
+    private var recordStart = 0L
+    private var player: Player? = null
+    private var speaking: GeminiHttp? = null
+
+    // Ikkalasi ham shifrlangan baytlar: fayl tanlash oynasi ilovani qulflasa ham, saqlab turish xavfsiz.
+    private var backupOut: ByteArray? = null
+    private var restoreIn: ByteArray? = null
+    private var backupDone = false
     private var pending: CompletableFuture<Boolean>? = null
     private val dialogs = ArrayList<Dialog>()
 
@@ -124,6 +148,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         lock()
         worker.shutdown()
+        voice.shutdown()
         super.onDestroy()
     }
 
@@ -139,6 +164,9 @@ class MainActivity : Activity() {
         session.incrementAndGet()
         http?.cancel()
         http = null
+        recorder?.cancel()
+        recorder = null
+        hush()
         pending?.complete(false)
         pending = null
         promptCancel?.cancel()
@@ -195,7 +223,7 @@ class MainActivity : Activity() {
                         lockView.visibility = View.GONE
                         chatView.visibility = View.VISIBLE
                         refresh()
-                        if (runCatching { vault.read("apikey") }.getOrNull() == null) settings()
+                        afterUnlock()
                     }, { e ->
                         vault.lock()
                         damaged(e is VaultLost)
@@ -203,6 +231,15 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun afterUnlock() {
+        if (backupDone) {
+            backupDone = false
+            runCatching { vault.write("backup", LocalDate.now().toString()) }
+        }
+        if (restoreIn != null) restore()
+        else if (runCatching { vault.read("apikey") }.getOrNull() == null) settings()
     }
 
     private fun damaged(lost: Boolean) {
@@ -273,10 +310,16 @@ class MainActivity : Activity() {
             settings()
             return
         }
-        val question = text.ifEmpty { "Bu matnni qisqacha tushuntir." }
+        ask(key, text.ifEmpty { "Bu matnni qisqacha tushuntir." }, text, extra, false)
+    }
+
+    /** @param typed xato bo'lsa yozish maydoniga qaytariladigan matn. */
+    private fun ask(key: String, question: String, typed: String, extra: String?, spoken: Boolean) {
         val before = conversation
         val s = session.get()
-        val client = GeminiHttp(key, model())
+        val client = GeminiHttp(key)
+        val model = model()
+        hush()
         http = client
         busy = true
         shared = null
@@ -286,11 +329,11 @@ class MainActivity : Activity() {
 
         worker.execute {
             val agent = Agent(
-                client,
+                Model { client.send(model, it) },
                 ToolRegistry(BasicTools.notes(notes)),
-                Approver { p -> ask(p, s) },
-                { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV"))) },
-                { e -> main.post { if (s == session.get()) record(e) } },
+                Approver { p -> confirm(p, s) },
+                { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV")), spoken) },
+                { e -> main.post { if (s == session.get()) report(e) } },
                 { s != session.get() },
             )
             val r = runCatching { agent.turn(before, question, extra) }
@@ -302,10 +345,11 @@ class MainActivity : Activity() {
                     conversation = it.conversation
                     add(Line(BOT, it.text))
                     save()
+                    if (spoken) speak(key, it.text)
                 }, { e ->
                     if (e !is Cancelled) add(Line(SYS, (e as? ModelException)?.message ?: "Kutilmagan xato (${e.javaClass.simpleName})."))
                     // Yuborilmagan savol yo'qolmasin.
-                    if (input.text.isEmpty()) input.setText(text)
+                    if (input.text.isEmpty()) input.setText(typed)
                     if (shared == null) shared = extra
                 })
                 refresh()
@@ -314,7 +358,7 @@ class MainActivity : Activity() {
     }
 
     /** Ishchi oqimda chaqiriladi va javobni kutadi. Vaqt o'tsa: rad. */
-    private fun ask(p: Proposal, s: Int): Boolean {
+    private fun confirm(p: Proposal, s: Int): Boolean {
         val answer = CompletableFuture<Boolean>()
         main.post {
             if (s != session.get() || isFinishing) answer.complete(false) else {
@@ -356,7 +400,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun record(e: AuditEntry) {
+    private fun report(e: AuditEntry) {
         val how = when (e.outcome) {
             Outcome.DONE -> "bajarildi"
             Outcome.DENIED -> "rad etildi"
@@ -385,6 +429,298 @@ class MainActivity : Activity() {
 
     private fun model() = runCatching { vault.read("model") }.getOrNull() ?: DEFAULT_MODEL
 
+    // ---------------------------------------------------------------- ovoz
+
+    /** Pastdagi bitta tugma: gapirish, tugatish, to'xtatish yoki yuborish. */
+    private fun action() {
+        when {
+            recorder != null -> recorder?.stop()
+            player != null || speaking != null -> {
+                hush()
+                refresh()
+            }
+            input.text.isNotBlank() || shared != null -> submit()
+            !busy -> listen()
+        }
+    }
+
+    private fun listen() {
+        val key = runCatching { vault.read("apikey") }.getOrNull()
+        if (key == null) {
+            settings()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), ASK_MIC)
+            return
+        }
+        val s = session.get()
+        val r = Recorder()
+        recorder = r
+        recordStart = SystemClock.elapsedRealtime()
+        r.start { pcm -> main.post { if (recorder === r) heard(key, pcm, s) } }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        tick(r)
+    }
+
+    private fun tick(r: Recorder) {
+        if (recorder !== r) return
+        actionLabel()
+        main.postDelayed({ tick(r) }, 500)
+    }
+
+    private fun heard(key: String, pcm: ByteArray?, s: Int) {
+        recorder = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (s != session.get()) return
+        if (pcm == null || pcm.size < Recorder.RATE) {
+            add(Line(SYS, if (pcm == null) "Mikrofondan yozib bo'lmadi. Boshqa ilova band qilgan bo'lishi mumkin." else "Yozuv juda qisqa. Gapirib bo'lgach, \"Tugatish\"ni bosing."))
+            refresh()
+            return
+        }
+        val client = GeminiHttp(key)
+        val model = model()
+        http = client
+        busy = true
+        refresh()
+        worker.execute {
+            val r = runCatching { Speech.parseTranscript(client.send(model, Speech.transcribeRequest(Wav.encode(pcm, Recorder.RATE)))) }
+            main.post {
+                if (s != session.get()) return@post
+                busy = false
+                http = null
+                val text = r.getOrNull()
+                if (text != null) ask(key, text, text, null, true) else {
+                    val e = r.exceptionOrNull()
+                    add(Line(SYS, if (e == null) "Gapingizni tushunmadim. Yana bir marta ayting." else (e as? ModelException)?.message ?: "Ovozni o'qib bo'lmadi."))
+                    refresh()
+                }
+            }
+        }
+    }
+
+    private fun speak(key: String, text: String) {
+        if (Speech.spoken(text).isEmpty()) return
+        hush()
+        val client = GeminiHttp(key)
+        val p = Player(this)
+        speaking = client
+        player = p
+        refresh()
+        voice.execute {
+            val e = runCatching { p.play(Speech.parseAudio(client.send(Speech.TTS_MODEL, Speech.speakRequest(text)))) }.exceptionOrNull()
+            main.post {
+                // Boshqa javob boshlangan yoki to'xtatilgan bo'lsa, bu natija kerak emas.
+                if (player !== p) return@post
+                player = null
+                speaking = null
+                if (e != null) add(Line(SYS, "Javobni ovozda o'qib bo'lmadi. ${(e as? ModelException)?.message ?: ""}".trim()))
+                refresh()
+            }
+        }
+    }
+
+    private fun hush() {
+        player?.stop()
+        player = null
+        speaking?.cancel()
+        speaking = null
+    }
+
+    private fun actionLabel() {
+        val t = when {
+            recorder != null -> {
+                val n = ((SystemClock.elapsedRealtime() - recordStart) / 1000).toInt()
+                "Tugatish %d:%02d".format(n / 60, n % 60)
+            }
+            player != null -> "To'xtatish"
+            input.text.isNotBlank() || shared != null -> "Yuborish"
+            else -> "Gapirish"
+        }
+        if (send.text.toString() != t) send.text = t
+        val on = !busy || recorder != null || player != null
+        send.isEnabled = on
+        send.alpha = if (on) 1f else 0.4f
+    }
+
+    override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, names, results)
+        if (code != ASK_MIC || !vault.open) return
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
+        else {
+            add(Line(SYS, "Gapirish uchun mikrofon ruxsati kerak. Uni telefon Sozlamalari → Ilovalar → Jarvis bo'limida yoqish mumkin. Yozib so'rash ruxsatsiz ham ishlaydi."))
+            refresh()
+        }
+    }
+
+    // ---------------------------------------------------------------- zaxira
+
+    private fun backup() {
+        val password = field("Zaxira paroli").apply {
+            // Ko'rinib turadi: foydalanuvchi uni saqlab qo'yishi kerak. Ekran yozuvdan himoyalangan.
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setText(Backup.newPassword())
+        }
+        val problem = label("", 14f, WARN)
+        val box = column().apply {
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(label("Eslatmalar va suhbat shu parol bilan shifrlanadi. Faylni Google Drive yoki boshqa joyga saqlash mumkin.\n\nAvval parolni nusxalab, parol menejeriga saqlang: usiz zaxirani hech kim ocha olmaydi. Ilovadan chiqsangiz bu oyna yopiladi; qaytib oching va saqlagan parolingizni shu yerga qo'ying. Gemini kaliti zaxiraga kirmaydi.", 14f, MUTED))
+            addView(password, gap(12))
+            addView(problem, gap(8))
+        }
+        val d = AlertDialog.Builder(this).setTitle("Zaxira nusxa").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Parolni saqladim, davom etish", null).setNegativeButton("Yopish", null).create()
+        show(d)
+        val yes = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        yes.setOnClickListener {
+            val p = password.text.toString().trim()
+            if (p.length < Backup.MIN_PASSWORD) {
+                problem.text = "Parol kamida ${Backup.MIN_PASSWORD} belgi bo'lsin."
+                return@setOnClickListener
+            }
+            yes.isEnabled = false
+            problem.text = "Shifrlanmoqda…"
+            val s = session.get()
+            worker.execute {
+                val r = runCatching {
+                    Backup.seal(p.toCharArray(), Backup.pack(notes.all().map { it.text }, vault.read("chat"), vault.read("lines")))
+                }
+                main.post {
+                    if (s != session.get()) return@post
+                    val b = r.getOrNull()
+                    if (b == null) {
+                        yes.isEnabled = true
+                        problem.text = "Zaxira tayyorlab bo'lmadi."
+                        return@post
+                    }
+                    d.dismiss()
+                    backupOut = b
+                    pick(
+                        Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, "Jarvis-zaxira-${LocalDate.now()}.jbk"),
+                        SAVE_FILE,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun pick(i: Intent, code: Int) {
+        try {
+            startActivityForResult(i, code)
+        } catch (e: RuntimeException) {
+            backupOut = null
+            toast("Telefonda fayl tanlash oynasi topilmadi.")
+        }
+    }
+
+    override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+        super.onActivityResult(code, result, data)
+        val uri = data?.data
+        when (code) {
+            SAVE_FILE -> {
+                val b = backupOut
+                backupOut = null
+                if (result != RESULT_OK || uri == null) return
+                if (b == null) toast("Zaxira saqlanmadi: ilova qayta ishga tushgan. Yana urinib ko'ring.") else writeBackup(uri, b)
+            }
+            OPEN_FILE -> if (result == RESULT_OK && uri != null) readBackup(uri)
+        }
+    }
+
+    private fun writeBackup(uri: Uri, b: ByteArray) = voice.execute {
+        // Yozib bo'lgach qayta o'qiladi: yarim yozilgan zaxira "tayyor" deyilmasin.
+        val ok = runCatching {
+            // Ayrim bulutli ilovalar "wt" rejimini qo'llamaydi; fayl yangi, shuning uchun "w" ham to'g'ri.
+            val out = runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull() ?: contentResolver.openOutputStream(uri, "w")
+            out!!.use { it.write(b) }
+            contentResolver.openInputStream(uri)!!.use { it.readBytes() }.contentEquals(b)
+        }.getOrDefault(false)
+        main.post {
+            toast(if (ok) "Zaxira saqlandi va tekshirildi." else "Zaxira to'liq saqlanmadi. Boshqa joyni tanlab, qayta urinib ko'ring.")
+            if (ok) {
+                backupDone = true
+                if (vault.open && lockView.visibility == View.GONE) afterUnlock()
+            }
+        }
+    }
+
+    private fun readBackup(uri: Uri) = voice.execute {
+        val b = runCatching {
+            contentResolver.openInputStream(uri)!!.use { s ->
+                val o = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16_384)
+                while (true) {
+                    val n = s.read(buf)
+                    if (n < 0) break
+                    o.write(buf, 0, n)
+                    check(o.size() <= Backup.MAX_SIZE)
+                }
+                o.toByteArray()
+            }
+        }.getOrNull()
+        main.post {
+            if (b == null) toast("Faylni o'qib bo'lmadi.") else {
+                restoreIn = b
+                // Aks holda qulf ochilgach davom etadi.
+                if (vault.open && lockView.visibility == View.GONE) restore()
+            }
+        }
+    }
+
+    private fun restore() {
+        val b = restoreIn ?: return
+        restoreIn = null
+        val password = field("Zaxira paroli").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        val problem = label("", 14f, WARN)
+        val box = column().apply {
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(label("Hozirgi ma'lumot o'chmaydi: yetishmayotgan eslatmalar qo'shiladi. Suhbat faqat hozirgisi bo'sh bo'lsa tiklanadi.", 14f, MUTED))
+            addView(password, gap(12))
+            addView(problem, gap(8))
+        }
+        val d = AlertDialog.Builder(this).setTitle("Zaxiradan tiklash").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Tiklash", null).setNegativeButton("Yopish", null).create()
+        show(d)
+        val yes = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        yes.setOnClickListener {
+            val p = password.text.toString().trim().toCharArray()
+            yes.isEnabled = false
+            problem.text = "Ochilmoqda…"
+            val s = session.get()
+            val chatEmpty = lines.isEmpty() && conversation.contents.isEmpty()
+            worker.execute {
+                val r = runCatching {
+                    val c = Backup.unpack(Backup.open(p, b))
+                    // Avval hammasi tekshiriladi, keyin yoziladi.
+                    val chat = c.chat?.let(Conversation::fromJson)
+                    val old = c.lines?.let(::parseLines).orEmpty()
+                    Triple(notes.merge(c.notes), chat, old)
+                }
+                main.post {
+                    if (s != session.get()) return@post
+                    r.fold({ (added, chat, old) ->
+                        d.dismiss()
+                        if (chatEmpty && chat != null) {
+                            conversation = chat
+                            lines.addAll(old)
+                        }
+                        add(Line(SYS, "Zaxiradan tiklandi: $added ta yangi eslatma."))
+                        save()
+                        refresh()
+                    }, { e ->
+                        yes.isEnabled = true
+                        problem.text = (e as? BackupException)?.message ?: "Tiklab bo'lmadi."
+                    })
+                }
+            }
+        }
+    }
+
+    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
     // ---------------------------------------------------------------- sozlamalar
 
     private fun settings() {
@@ -395,12 +731,17 @@ class MainActivity : Activity() {
         name.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         name.setText(model())
         val problem = label("", 14f, WARN)
+        val save = button("Zaxira nusxa olish", false)
+        val open = button("Zaxiradan tiklash", false)
         val box = column().apply {
             setPadding(dp(24), dp(12), dp(24), 0)
             addView(label("Kalitni aistudio.google.com saytida olasiz. U shu telefonda shifrlab saqlanadi va faqat Google serveriga yuboriladi. Bepul tarifda Google yozganlaringizdan xizmatini yaxshilash uchun foydalanishi mumkin.", 14f, MUTED))
             addView(key, gap(12))
             addView(name, gap(12))
             addView(problem, gap(8))
+            addView(label(lastBackup(), 14f, MUTED), gap(8))
+            addView(save, gap(4))
+            addView(open, gap(4))
         }
         val d = AlertDialog.Builder(this)
             .setTitle("Sozlamalar")
@@ -410,6 +751,14 @@ class MainActivity : Activity() {
             .setNeutralButton("Hammasini o'chirish") { _, _ -> confirmWipe() }
             .create()
         show(d)
+        save.setOnClickListener {
+            d.dismiss()
+            backup()
+        }
+        open.setOnClickListener {
+            d.dismiss()
+            pick(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_FILE)
+        }
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val k = key.text.toString().trim()
             val m = name.text.toString().trim()
@@ -426,6 +775,11 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun lastBackup(): String {
+        val d = runCatching { vault.read("backup") }.getOrNull()
+        return if (d == null) "Zaxira hali olinmagan. Telefon yo'qolsa yoki ilova o'chirilsa, ma'lumot tiklanmaydi." else "Oxirgi zaxira: $d"
     }
 
     private fun clearChat() {
@@ -481,8 +835,13 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             maxLines = 5
             filters = arrayOf(InputFilter.LengthFilter(8000))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                override fun afterTextChanged(s: Editable?) = actionLabel()
+            })
         }
-        send = button("Yuborish", true).apply { setOnClickListener { submit() } }
+        send = button("Gapirish", true).apply { setOnClickListener { action() } }
         val bottom = LinearLayout(this).apply {
             gravity = Gravity.BOTTOM
             setPadding(dp(12), dp(8), dp(12), dp(12))
@@ -515,11 +874,17 @@ class MainActivity : Activity() {
         val s = shared
         attachment.visibility = if (s == null) View.GONE else View.VISIBLE
         attachment.text = if (s == null) "" else "Ulashilgan matn qo'shiladi: ${s.length} belgi. Olib tashlash uchun bosing."
-        send.isEnabled = !busy
-        send.alpha = if (busy) 0.4f else 1f
+        actionLabel()
         list.removeAllViews()
-        if (lines.isEmpty()) list.addView(label("Salom. Savol bering yoki \"… eslab qol\" deng.\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
+        if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosib savol bering, yozing yoki \"… eslab qol\" deng.\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
         for (l in lines) list.addView(bubble(l), bubbleParams(l))
+        val last = lines.lastOrNull()
+        if (!busy && player == null && last?.who == BOT) list.addView(
+            button("Tinglash", false).apply {
+                setOnClickListener { runCatching { vault.read("apikey") }.getOrNull()?.let { speak(it, last.text) } }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
+        )
         if (busy) list.addView(label("Jarvis o'ylayapti…", 14f, MUTED), gap(10))
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
@@ -601,6 +966,9 @@ class MainActivity : Activity() {
         const val DEFAULT_MODEL = "gemini-3.8-flash"
         const val MAX_SHARED = 20_000
         const val MAX_LINES = 200
+        const val ASK_MIC = 1
+        const val SAVE_FILE = 2
+        const val OPEN_FILE = 3
         val KEY = Regex("[A-Za-z0-9_.-]{20,300}")
         val BG = Color.parseColor("#07111A")
         val CARD = Color.parseColor("#12222F")

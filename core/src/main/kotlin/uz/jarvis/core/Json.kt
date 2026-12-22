@@ -55,6 +55,8 @@ object Json {
     }
 
     private fun quote(o: StringBuilder, s: String) {
+        // Bir marta hisoblanadi: uzun matnda har belgi uchun qayta tekshirish juda sekin.
+        val wellFormed = paired(s)
         o.append('"')
         for (c in s) when {
             c == '"' -> o.append("\\\"")
@@ -62,7 +64,7 @@ object Json {
             c == '\n' -> o.append("\\n")
             c == '\r' -> o.append("\\r")
             c == '\t' -> o.append("\\t")
-            c < ' ' || c == '\u2028' || c == '\u2029' || c.isSurrogate() && !paired(s, c) ->
+            c < ' ' || c == '\u2028' || c == '\u2029' || !wellFormed && c.isSurrogate() ->
                 o.append("\\u").append(c.code.toString(16).padStart(4, '0'))
             else -> o.append(c)
         }
@@ -71,7 +73,7 @@ object Json {
 
     // Juftlanmagan surrogat UTF-8 ga o'tganda buziladi. Tekshiruv butun satr bo'yicha:
     // bitta yolg'iz surrogat bo'lsa, shu satrdagi hammasi \u ko'rinishida yoziladi.
-    private fun paired(s: String, @Suppress("UNUSED_PARAMETER") c: Char): Boolean {
+    private fun paired(s: String): Boolean {
         var i = 0
         while (i < s.length) {
             if (s[i].isHighSurrogate()) {

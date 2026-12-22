@@ -1,25 +1,27 @@
 package uz.jarvis.app
 
 import uz.jarvis.core.Gemini
-import uz.jarvis.core.Model
 import uz.jarvis.core.ModelException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.thread
 
 /** Ilovaning yagona tarmoq nuqtasi: bitta manzil, faqat HTTPS, yo'naltirishlarsiz. */
-class GeminiHttp(private val apiKey: String, private val model: String) : Model {
+class GeminiHttp(private val apiKey: String) {
     @Volatile private var current: HttpsURLConnection? = null
     @Volatile private var stopped = false
 
     fun cancel() {
         stopped = true
-        current?.disconnect()
+        // Asosiy oqimda tarmoqqa tegish istisno berishi va qulflashni yarimda to'xtatishi mumkin.
+        val c = current ?: return
+        thread(name = "uzish") { runCatching { c.disconnect() } }
     }
 
-    override fun send(requestJson: String): String {
+    fun send(model: String, requestJson: String): String {
         if (!Gemini.validModel(model)) throw ModelException("Model nomi noto'g'ri.")
         val c = URL("https://$HOST/v1beta/models/$model:generateContent").openConnection() as HttpsURLConnection
         current = c
@@ -38,7 +40,7 @@ class GeminiHttp(private val apiKey: String, private val model: String) : Model 
             c.setFixedLengthStreamingMode(body.size)
             c.outputStream.use { it.write(body) }
             val code = c.responseCode
-            if (code != 200) throw ModelException(explain(code))
+            if (code != 200) throw ModelException(explain(code, model))
             return c.inputStream.use(::readLimited)
         } catch (e: IOException) {
             throw ModelException("Internetga ulanib bo'lmadi. Aloqani tekshirib, qayta urinib ko'ring.")
@@ -59,7 +61,7 @@ class GeminiHttp(private val apiKey: String, private val model: String) : Model 
         }
     }
 
-    private fun explain(code: Int) = when (code) {
+    private fun explain(code: Int, model: String) = when (code) {
         400 -> "Gemini so'rovni qabul qilmadi (400). Kalit yoki model nomini Sozlamalarda tekshiring."
         401, 403 -> "Gemini kaliti rad etildi ($code). Sozlamalarda kalitni yangilang."
         404 -> "\"$model\" modeli topilmadi. Sozlamalarda boshqa model yozing."
@@ -70,6 +72,6 @@ class GeminiHttp(private val apiKey: String, private val model: String) : Model 
 
     private companion object {
         const val HOST = "generativelanguage.googleapis.com"
-        const val MAX = 4_000_000
+        const val MAX = 16_000_000 // bir-ikki daqiqalik ovoz ham sig'adi
     }
 }

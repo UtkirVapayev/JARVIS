@@ -234,6 +234,90 @@ class CoreTest {
         assertEquals(Risk.CONFIRM, risks["save_note"])
     }
 
+    @Test fun jsonIsFastWithManyEmoji() {
+        val s = "😀".repeat(200_000)
+        val t = System.nanoTime()
+        assertEquals(s, Json.parse(Json.write(s)))
+        assertTrue(System.nanoTime() - t < 5_000_000_000L)
+    }
+
+    // ---------- Ovoz
+    @Test fun wavRoundTrip() {
+        val p = Wav.decode(Wav.encode(byteArrayOf(1, 2, 3, 4), 16000))
+        assertEquals(16000, p.rate); assertEquals(1, p.channels)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), p.data)
+    }
+
+    @Test fun wavBadSizesAreSafe() {
+        val good = Wav.encode(ByteArray(10), 24000)
+        val streaming = good.clone().also { for (i in 40..43) it[i] = -1 }
+        assertEquals(10, Wav.decode(streaming).data.size)
+        for (n in 0..43) assertThrows("$n", ModelException::class.java) { Wav.decode(good.copyOf(n)) }
+        // Har bir sarlavha bayti buzilganda: yo o'qiladi, yo tushunarli xato, boshqa istisno yo'q.
+        for (i in 0..43) for (v in listOf(0, 1, 127, -1, -128)) try {
+            Wav.decode(good.clone().also { it[i] = v.toByte() })
+        } catch (_: ModelException) {}
+    }
+
+    @Test fun speechRequestsHaveNoTools() {
+        for (r in listOf(Speech.transcribeRequest(ByteArray(3)), Speech.speakRequest("salom"))) assertFalse("tools" in Json.parseObject(r))
+        assertTrue(Speech.speakRequest("a").contains("\"speechConfig\":{\"voiceConfig\":{\"voice\":\"Charon\"}}"))
+    }
+
+    @Test fun transcriptAndAudioParse() {
+        assertEquals("Salom", Speech.parseTranscript(say(" Salom ")))
+        assertNull(Speech.parseTranscript(say("[BO'SH]")))
+        val d = java.util.Base64.getEncoder().encodeToString(Wav.encode(ByteArray(4), 24000))
+        assertEquals(24000, Speech.parseAudio("""{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"$d"}}]}}]}""").rate)
+        assertThrows(ModelException::class.java) { Speech.parseAudio(say("matn")) }
+        assertThrows(ModelException::class.java) { Speech.parseAudio("""{"candidates":[{"content":{"parts":[{"inlineData":{"data":"%%"}}]}}]}""") }
+    }
+
+    @Test fun spokenTextIsClean() {
+        assertEquals("Reja\nbir\nikki", Speech.spoken("## Reja\n- **bir**\n* `ikki`"))
+        assertTrue(Speech.spoken("Gap bor. ".repeat(400)).let { it.length <= 1500 && it.endsWith(".") })
+    }
+
+    // ---------- Zaxira
+    private val pw = "uzun-parol-123".toCharArray()
+
+    @Test fun backupRoundTripAndTamper() {
+        val b = Backup.seal(pw, Backup.pack(listOf("bozor", "dori"), null, null), 1000)
+        val c = Backup.unpack(Backup.open(pw, b))
+        assertEquals(listOf("bozor", "dori"), c.notes); assertNull(c.chat)
+        assertThrows(BackupException::class.java) { Backup.open("boshqa-parol-12".toCharArray(), b) }
+        for (i in b.indices) if (i !in 9..12) assertThrows("$i", BackupException::class.java) {
+            Backup.open(pw, b.clone().also { it[i] = (it[i].toInt() xor 1).toByte() })
+        }
+        val slow = b.clone().also { it[9] = 127 }
+        assertThrows(BackupException::class.java) { Backup.open(pw, slow) }
+        assertThrows(BackupException::class.java) { Backup.open(pw, ByteArray(3)) }
+        assertThrows(IllegalArgumentException::class.java) { Backup.seal("qisqa".toCharArray(), "x") }
+    }
+
+    @Test fun backupBadContentIsClear() {
+        for (s in listOf("[]", "{}", """{"v":2}""", """{"v":1,"notes":[1]}""", """{"v":1,"notes":null}""", """{"v":1,"notes":[],"chat":"x"}"""))
+            assertThrows(s, BackupException::class.java) { Backup.unpack(s) }
+    }
+
+    @Test fun restoreNeverDeletes() {
+        var disk: String? = null
+        val n = Notes({ disk }, { disk = it })
+        n.add("bor")
+        assertEquals(1, n.merge(listOf("bor", "yangi", "yangi")))
+        assertEquals(listOf("bor", "yangi"), n.all().map { it.text })
+    }
+
+    @Test fun generatedPasswordIsStrong() {
+        val a = Backup.newPassword()
+        assertTrue(a, Regex("([A-Z2-9]{5}-){4}[A-Z2-9]{5}").matches(a))
+        assertNotEquals(a, Backup.newPassword())
+    }
+
+    @Test fun realIterationCountWorks() {
+        assertEquals("x", Backup.open(pw, Backup.seal(pw, "x")))
+    }
+
     // ---------- Yangilanish: 0.1 versiyada saqlangan ma'lumot har doim o'qilishi SHART.
     // Bu testlarni o'zgartirmang: format o'zgarsa, eskisini o'qiydigan kod qo'shiladi.
     @Test fun oldEncryptedFileStillOpens() {
@@ -247,5 +331,10 @@ class CoreTest {
         val c = Conversation.fromJson("""{"contents":[{"role":"user","parts":[{"text":"salom"}]}],"tainted":false}""")
         assertEquals(1, c.contents.size)
         assertFalse(c.tainted)
+    }
+
+    @Test fun oldBackupStillOpens() {
+        val blob = java.util.Base64.getDecoder().decode("SkFSVklTQksxAAAD6AABAgMEBQYHCAkKCwwNDg8AAQIDBAUGBwgJCguJNaEIzywF1LOJefa01kcPg3FhVHePaS3kSeeZ7lPR9AJ/c68A7IDRw5i7WhgUaogp3UgYADnzT94JF7MPRR6jSK0=")
+        assertEquals(listOf("bozor"), Backup.unpack(Backup.open(pw, blob)).notes)
     }
 }

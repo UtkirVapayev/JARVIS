@@ -14,7 +14,7 @@ got="$("$bt/apksigner" verify --print-certs "$RUNNER_TEMP/signed.apk" | sed -n '
 [ "$got" = "$(cat signing/cert.sha256)" ] || fail "Imzo doimiy kalitga mos emas: bu APK eskisining ustidan o'rnatilmas edi."
 
 perms="$("$bt/aapt2" dump permissions "$RUNNER_TEMP/signed.apk" | sed -n "s/^uses-permission: name='\([^']*\)'.*/\1/p" | sort | tr '\n' ' ')"
-[ "$perms" = "android.permission.HIDE_OVERLAY_WINDOWS android.permission.INTERNET android.permission.USE_BIOMETRIC " ] || fail "APK'da kutilmagan ruxsat: $perms"
+[ "$perms" = "android.permission.HIDE_OVERLAY_WINDOWS android.permission.INTERNET android.permission.RECORD_AUDIO android.permission.USE_BIOMETRIC " ] || fail "APK'da kutilmagan ruxsat: $perms"
 
 "$bt/aapt2" dump badging "$RUNNER_TEMP/signed.apk" > "$RUNNER_TEMP/badging.txt"
 grep -q "^package: name='uz.jarvis.shaxsiy'" "$RUNNER_TEMP/badging.txt" || fail "Ilova nomi (applicationId) o'zgargan: ma'lumotlar ko'rinmay qolar edi."
