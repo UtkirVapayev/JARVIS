@@ -57,7 +57,7 @@ class Check : Instrumentation() {
             val e = runCatching(step).exceptionOrNull()
             if (e != null) failed++
             say(if (e == null) "OK    $name" else "XATO  $name: $e\n" + e.stackTrace.take(8).joinToString("\n") { "        $it" } + "\n      ekranda: ${texts()}")
-            if (e != null) runCatching { shot("xato_$failed") }
+            
         }
         say(if (failed == 0) "NATIJA: hammasi o'tdi" else "NATIJA: $failed ta xato")
         finish(if (failed == 0) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "\n$log") })
@@ -121,11 +121,11 @@ class Check : Instrumentation() {
         gone("Sozlamalar")
         waitFor("Salom.", 5)
         shot("suhbat_bosh")
-        ui { views().filterIsInstance<EditText>().first { it.isShown }.setText("Salom") }
+        type("Salom")
         press("Yuborish")
         // Yaroqsiz kalit yoki internet yo'q: ikkalasida ham tushunarli xabar chiqishi kerak.
         waitFor(Regex("rad etildi|qabul qilmadi|ulanib bo'lmadi"), 60)
-        ui { views().filterIsInstance<EditText>().first { it.isShown }.setText("") }
+        type("")
         shot("suhbat_xato")
     }
 
@@ -236,13 +236,30 @@ class Check : Instrumentation() {
 
     private fun leaveAndReturn() {
         shell("input keyevent KEYCODE_HOME")
-        Thread.sleep(2000)
-        check(texts().none { it.contains("Salom") && !it.contains("JARVIS") } || views().none { it.isShown && it is EditText }) { "chiqilganda qulflanmadi" }
+        Thread.sleep(500)
+        // Suhbat ko'rinishi yopilishi va kalit xotiradan ketishi kerak.
+        var waited = 500
+        while (visibleChat() && waited < 15_000) {
+            Thread.sleep(250)
+            waited += 250
+        }
+        say("      chiqilgach ${waited} ms ichida qulflandi")
+        check(!visibleChat()) { "chiqilganda qulflanmadi" }
         shell("am start -n uz.jarvis.shaxsiy/uz.jarvis.app.MainActivity")
         Thread.sleep(3000)
         waitFor("Ochish", 5)
         pin()
         waitFor("Tozalash", 25)
+    }
+
+    private fun visibleChat() = ui {
+        fun has(v: View): Boolean = v.visibility == View.VISIBLE && (v is EditText || v is ViewGroup && (0 until v.childCount).any { has(v.getChildAt(it)) })
+        has(activity.findViewById(android.R.id.content))
+    }
+
+    private fun type(t: String) {
+        val f = views().filterIsInstance<EditText>().first { it.isShown }
+        ui { f.setText(t) }
     }
 
     private fun phone() {
@@ -316,8 +333,34 @@ class Check : Instrumentation() {
         Thread.sleep(1500)
     }
 
+    /** Kesilgan matn, ekrandan chiqqan yoki bosish qiyin bo'lgan tugma: xato. */
+    private fun layout(name: String) {
+        val bad = ui {
+            val d = targetContext.resources.displayMetrics
+            val out = ArrayList<String>()
+            fun walk(v: View, scrolls: Boolean) {
+                if (v.visibility != View.VISIBLE) return
+                if (v is TextView && v.text.isNotBlank() && v.isShown) {
+                    val at = IntArray(2).also(v::getLocationOnScreen)
+                    val l = v.layout
+                    val t = v.text.toString().take(30)
+                    if (at[0] < 0 || at[0] + v.width > d.widthPixels) out += "yon tomondan chiqqan: $t"
+                    if (!scrolls && at[1] + v.height > d.heightPixels + 200) out += "pastdan chiqqan: $t"
+                    if (l != null && v !is EditText && l.height > v.height - v.compoundPaddingTop - v.compoundPaddingBottom + 2) out += "kesilgan: $t"
+                    if (l != null && v.isClickable && v !is EditText && l.lineCount > 3 && v !is android.widget.CompoundButton) out += "tugma juda tor: $t"
+                    if (v is android.widget.Button && v.isClickable && v.height < 40 * d.density) out += "tugma past: $t (${(v.height / d.density).toInt()} dp)"
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), scrolls || v is android.widget.ScrollView)
+            }
+            walk(WindowInspector.getGlobalWindowViews().last(), false)
+            out
+        }
+        check(bad.isEmpty()) { "$name: $bad" }
+    }
+
     /** Ilova o'zini o'zi chizadi: tizim skrinshoti FLAG_SECURE tufayli qora bo'lar edi. */
     private fun shot(name: String) {
+        layout(name)
         val roots = ui { WindowInspector.getGlobalWindowViews() }
         val b = ui {
             val first = roots.first()
