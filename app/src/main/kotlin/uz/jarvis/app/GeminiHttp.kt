@@ -34,6 +34,20 @@ class GeminiHttp(private val apiKey: String, private val waiting: () -> Unit = {
         throw ModelException(Router.explain(e, model))
     }
 
+    /** Har bir modelni alohida, qayta urinishsiz tekshiradi: muammo qayerdaligini ko'rsatadi. */
+    fun probe(chosen: String): String = (listOf(chosen) + Router.text.models).distinct().joinToString("\n") { m ->
+        val t = System.nanoTime()
+        val r = try {
+            once(m, Gemini.request("Bir so'z bilan javob ber.", listOf(Gemini.userText("Salom")), emptyList()))
+            "ishlayapti"
+        } catch (e: HttpFailure) {
+            "xato ${e.code}${e.reason?.let { " $it" } ?: ""}"
+        } catch (e: ModelException) {
+            "aloqa yo'q"
+        }
+        "$m: $r (${(System.nanoTime() - t) / 1_000_000} ms)"
+    }
+
     private fun once(model: String, requestJson: String): String {
         if (!Gemini.validModel(model)) throw ModelException("Model nomi noto'g'ri.")
         val c = URL("https://$HOST/v1beta/models/$model:generateContent").openConnection() as HttpsURLConnection

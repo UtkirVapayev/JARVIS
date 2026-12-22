@@ -13,6 +13,7 @@ class Router(
     private val sleep: (Long) -> Unit = Thread::sleep,
     private val jitter: () -> Double = { Math.random() },
 ) {
+    val models: List<String> get() = spare
     private val busyUntil = HashMap<String, Long>()
 
     @Synchronized

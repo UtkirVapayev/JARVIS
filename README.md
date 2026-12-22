@@ -16,7 +16,7 @@ Matnli va ovozli suhbat, "Jarvis" deb chaqirish, egasining ovozini tanish, besht
 | Sahifa yoki xabar ichida yashirin buyruq | Ulashilgan matn belgilanadi, shundan keyin xotirani o'zgartirish barmoq izi, telefon amallari tasdiq so'raydi | `core/Policy.kt` |
 | Tasdiq oynasida boshqa narsa ko'rsatish | Aynan bajariladigan qiymat ko'rsatiladi, ko'rinmas belgilar ochiladi | `core/Safe.kt` |
 | Telefon o'g'irlansa | AES-256-GCM. Kalit Android Keystore'da, faqat barmoq izi yoki ekran qulfidan keyin ishlaydi. Ilovadan chiqilsa, darhol qulflanadi | `app/Vault.kt` |
-| Tarmoqni tinglash | Bitta manzil, faqat HTTPS, foydalanuvchi sertifikatlariga ishonilmaydi, ochiq port yo'q | `app/GeminiHttp.kt` |
+| Tarmoqni tinglash | Gemini va nutq modeli manzilidan boshqasiga ulanmaydi, faqat HTTPS, foydalanuvchi sertifikatlariga ishonilmaydi, ochiq port yo'q | `app/GeminiHttp.kt` |
 | Ekranni yozib olish, ustidan oyna chizish | `FLAG_SECURE`, Android 12+ da begona oynalar yashiriladi | `app/MainActivity.kt` |
 | Zararli kutubxona | Bitta tashqi kutubxona: ONNX Runtime (Microsoft), telefondagi ovoz modellari uchun | `app/build.gradle.kts` |
 | O'zboshimcha qo'ng'iroq yoki SMS | Ilovada bunday ruxsat yo'q. Oyna tayyorlanadi, tugmani foydalanuvchi bosadi. `*` va `#` li xizmat kodlari bloklangan | `core/Phone.kt` |
@@ -24,6 +24,17 @@ Matnli va ovozli suhbat, "Jarvis" deb chaqirish, egasining ovozini tanish, besht
 | Ovoz yashirin yozilishi | Odatda mikrofon faqat "Gapirish" va "Tugatish" orasida ishlaydi. Qo'lsiz rejim yoqilsa doim tinglaydi, lekin "Jarvis" deyilmaguncha va ovoz tanilmaguncha hech narsa yuborilmaydi. Yozuv faylga tushmaydi, qulflansa o'chadi | `app/Audio.kt` |
 | Telefon yo'qolishi | Parol bilan shifrlangan zaxira (AES-256-GCM, PBKDF2 600 000) | `core/Backup.kt` |
 | Ruxsatlar sezilmay ko'payishi | CI ro'yxatdagidan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
+
+## Internetsiz va kalitsiz
+
+| Nima | Qayerda ishlaydi |
+|---|---|
+| Buyruqlar: budilnik, taymer, taqvim, qo'ng'iroq, SMS, ilova, xarita, chiroq, ovoz, batareya, soat, eslatma | Telefonning o'zida, qoidalar asosida (`core/Brain.kt`) |
+| Ovozni matnga aylantirish | Telefonda, 365 MB model bir marta yuklangach (`app/Offline.kt`, `core/Repair.kt`) |
+| Javobni o'qish | Gemini ovozi; bo'lmasa telefonning o'z ovozi |
+| Erkin suhbat | Hozircha faqat Gemini |
+
+Nutq modeli: Meta Omnilingual ASR 300M CTC, int8 (Apache-2.0), Hugging Face'dagi aniq commit'dan. SHA-256 dasturga yozilgan, mos kelmasa fayl o'chiriladi.
 
 ## Qo'lsiz rejim
 

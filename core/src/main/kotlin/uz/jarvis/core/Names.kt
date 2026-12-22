@@ -35,7 +35,7 @@ object Names {
                 // "onamga" -> "Onam": qo'shimcha qolib ketgan bo'lsa
                 q.all { w -> k.any { it.length >= 3 && w.startsWith(it) && w.length - it.length <= 4 } } -> 1
                 else -> 0
-            }
+            }.let { if (it == 0 && k.isNotEmpty() && q.all { w -> k.any { n -> Repair.sounds(w, n) } }) -1 else it }
             if (s == 0) null else x to s
         }
         val best = scored.maxOfOrNull { it.second } ?: return emptyList()

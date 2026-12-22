@@ -51,6 +51,7 @@ import uz.jarvis.core.Approver
 import uz.jarvis.core.AuditEntry
 import uz.jarvis.core.Backup
 import uz.jarvis.core.BackupException
+import uz.jarvis.core.Brain
 import uz.jarvis.core.BasicTools
 import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Conversation
@@ -115,6 +116,7 @@ class MainActivity : Activity() {
     private var recordStart = 0L
     private var player: Player? = null
     private var speaking: GeminiHttp? = null
+    private val localVoice = lazy { LocalVoice(this) }
 
     // Ikkalasi ham shifrlangan baytlar: fayl tanlash oynasi ilovani qulflasa ham, saqlab turish xavfsiz.
     private var backupOut: ByteArray? = null
@@ -197,6 +199,7 @@ class MainActivity : Activity() {
         lock()
         worker.shutdown()
         voice.shutdown()
+        if (localVoice.isInitialized()) localVoice.value.close()
         super.onDestroy()
     }
 
@@ -225,6 +228,7 @@ class MainActivity : Activity() {
         dialogs.toList().forEach { it.dismiss() }
         dialogs.clear()
         vault.lock()
+        worker.execute { SpeechPack.release() }
         conversation = Conversation()
         lines.clear()
         unheard = null
@@ -297,7 +301,7 @@ class MainActivity : Activity() {
         WakeService.sync(this)
         Ears.front = { pcm ->
             val key = runCatching { vault.read("apikey") }.getOrNull()
-            if (key != null && visible && !busy && recorder == null && player == null && dialogs.isEmpty()) {
+            if (visible && !busy && recorder == null && player == null && dialogs.isEmpty()) {
                 heard(key, Voice.bytes(pcm), session.get())
             }
         }
@@ -305,8 +309,7 @@ class MainActivity : Activity() {
         Ears.carry = null
         val key = runCatching { vault.read("apikey") }.getOrNull()
         if (restoreIn != null) restore()
-        else if (carried != null && key != null) ask(key, carried, carried, null, true)
-        else if (runCatching { vault.read("apikey") }.getOrNull() == null) settings()
+        else if (carried != null) ask(key, carried, carried, null, true)
     }
 
     private fun damaged(lost: Boolean) {
@@ -375,18 +378,14 @@ class MainActivity : Activity() {
         val extra = shared
         if (busy || !vault.open || text.isEmpty() && extra == null) return
         val key = runCatching { vault.read("apikey") }.getOrNull()
-        if (key == null) {
-            settings()
-            return
-        }
         ask(key, text.ifEmpty { "Bu matnni qisqacha tushuntir." }, text, extra, false)
     }
 
     /** @param typed xato bo'lsa yozish maydoniga qaytariladigan matn. */
-    private fun ask(key: String, question: String, typed: String, extra: String?, spoken: Boolean) {
+    private fun ask(key: String?, question: String, typed: String, extra: String?, spoken: Boolean) {
         val before = conversation
         val s = session.get()
-        val client = GeminiHttp(key, ::serverBusy)
+        val client = key?.let { GeminiHttp(it, ::serverBusy) }
         val model = model()
         hush()
         val phone = AndroidPhone(this, host(s))
@@ -399,14 +398,18 @@ class MainActivity : Activity() {
 
         worker.execute {
             val agent = Agent(
-                Model { client.send(model, it) },
+                Model { (client ?: throw ModelException("Bu savolga suhbat modeli kerak: Sozlash'da Gemini kalitini kiriting.\n\n${Brain.HELP}")).send(model, it) },
                 ToolRegistry(BasicTools.notes(notes) + PhoneTools.all(phone) { LocalDateTime.now() }),
                 Approver { p -> confirm(p, s) },
                 { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV")), spoken) },
                 { e -> main.post { if (s == session.get()) report(e) } },
                 { s != session.get() },
             )
-            val r = runCatching { agent.turn(before, question, extra) }
+            val r = runCatching {
+                // Oddiy buyruqlar telefonning o'zida tushuniladi: tez, internetsiz va limitsiz.
+                val u = if (extra == null) Brain.understand(question, LocalDateTime.now()) else null
+                if (u != null) agent.offline(before, question, u) else agent.turn(before, question, extra)
+            }
             main.post {
                 if (s != session.get()) return@post
                 busy = false
@@ -558,8 +561,9 @@ class MainActivity : Activity() {
 
     private fun listen() {
         val key = runCatching { vault.read("apikey") }.getOrNull()
-        if (key == null) {
-            settings()
+        if (key == null && !SpeechPack.ready(this)) {
+            add(Line(SYS, "Ovozni tushunish uchun Sozlash'da oflayn nutq modelini yuklang (kalit kerak emas) yoki Gemini kalitini kiriting. Yozma buyruqlar hozir ham ishlaydi."))
+            refresh()
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -582,7 +586,7 @@ class MainActivity : Activity() {
         main.postDelayed({ tick(r) }, 500)
     }
 
-    private fun heard(key: String, pcm: ByteArray?, s: Int) {
+    private fun heard(key: String?, pcm: ByteArray?, s: Int) {
         recorder = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (s != session.get()) return
@@ -591,13 +595,13 @@ class MainActivity : Activity() {
             refresh()
             return
         }
-        val client = GeminiHttp(key, ::serverBusy)
+        val client = key?.let { GeminiHttp(it, ::serverBusy) }
         val model = model()
         http = client
         busy = true
         refresh()
         worker.execute {
-            val r = runCatching { Speech.parseTranscript(client.send(model, Speech.transcribeRequest(Wav.encode(pcm, Recorder.RATE)))) }
+            val r = runCatching { Hear.text(this, Voice.shorts(pcm), client, model) }
             main.post {
                 if (s != session.get()) return@post
                 busy = false
@@ -618,16 +622,20 @@ class MainActivity : Activity() {
         main.post { if (busy) hudText.text = "Google band, qayta urinyapman…" }
     }
 
-    private fun speak(key: String, text: String) {
+    private fun speak(key: String?, text: String) {
         if (Speech.spoken(text).isEmpty()) return
         hush()
-        val client = GeminiHttp(key, ::serverBusy)
+        val client = key?.let { GeminiHttp(it, ::serverBusy) }
         val p = Player(this) { hud.level = it }
         speaking = client
         player = p
         refresh()
         voice.execute {
-            val e = runCatching { p.play(Speech.parseAudio(client.send(Speech.TTS_MODEL, Speech.speakRequest(text)))) }.exceptionOrNull()
+            val e = runCatching {
+                val pcm = client?.let { c -> runCatching { Speech.parseAudio(c.send(Speech.TTS_MODEL, Speech.speakRequest(text))) }.getOrNull() }
+                if (pcm != null) p.play(pcm)
+                else if (player === p && !localVoice.value.speak(text)) throw ModelException("Telefonda o'zbek yoki turk ovozi topilmadi.")
+            }.exceptionOrNull()
             main.post {
                 // Boshqa javob boshlangan yoki to'xtatilgan bo'lsa, bu natija kerak emas.
                 if (player !== p) return@post
@@ -644,6 +652,7 @@ class MainActivity : Activity() {
         player = null
         speaking?.cancel()
         speaking = null
+        if (localVoice.isInitialized()) localVoice.value.stop()
     }
 
     private fun actionLabel() {
@@ -870,15 +879,21 @@ class MainActivity : Activity() {
         val problem = label("", 14f, WARN)
         val style = button("Ko'rinish: ${look.title}", false)
         val hands = button("Qo'lsiz rejim va ovozim", false)
+        val packText = label("", 14f, MUTED)
+        val pack = button("", !SpeechPack.ready(this))
+        val probe = button("Gemini aloqasini tekshirish", false)
         val save = button("Zaxira nusxa olish", false)
         val open = button("Zaxiradan tiklash", false)
         val box = column().apply {
             setPadding(dp(24), dp(12), dp(24), 0)
-            addView(label("Kalitni aistudio.google.com saytida olasiz. U shu telefonda shifrlab saqlanadi va faqat Google serveriga yuboriladi. Bepul tarifda Google yozganlaringizdan xizmatini yaxshilash uchun foydalanishi mumkin.", 14f, MUTED))
+            addView(label("Buyruqlar kalitsiz ham ishlaydi. Erkin suhbat uchun Gemini kaliti kerak: uni aistudio.google.com saytida olasiz. U shu telefonda shifrlab saqlanadi va faqat Google serveriga yuboriladi. Bepul tarifda Google yozganlaringizdan xizmatini yaxshilash uchun foydalanishi mumkin.", 14f, MUTED))
             addView(key, gap(12))
             addView(name, gap(12))
             addView(problem, gap(8))
-            addView(style, gap(8))
+            addView(packText, gap(8))
+            addView(pack, gap(4))
+            if (hasKey) addView(probe, gap(4))
+            addView(style, gap(4))
             addView(hands, gap(4))
             addView(label(lastBackup(), 14f, MUTED), gap(12))
             addView(save, gap(4))
@@ -901,6 +916,36 @@ class MainActivity : Activity() {
             .setNeutralButton("Hammasini o'chirish") { _, _ -> confirmWipe() }
             .create()
         show(d)
+        fun packState() {
+            if (!d.isShowing) return
+            val p = SpeechPack.progress
+            packText.text = when {
+                p != null -> "Oflayn nutq modeli yuklanmoqda: $p%. Jarvis'dan chiqib tursangiz ham davom etadi, lekin tizim to'xtatsa, qayta bosing."
+                SpeechPack.ready(this) -> "Oflayn nutq modeli o'rnatilgan: ovozli buyruqlar internetsiz ishlaydi."
+                else -> SpeechPack.problem ?: "Ovozli buyruqlar internetsiz va kalitsiz ishlashi uchun nutq modelini bir marta yuklang (365 MB, Wi-Fi tavsiya etiladi)."
+            }
+            pack.text = if (SpeechPack.ready(this)) "Oflayn modelni o'chirish" else if (p != null) "Yuklanmoqda…" else "Oflayn nutq modelini yuklash"
+            pack.isEnabled = p == null
+            if (p != null) main.postDelayed(::packState, 700)
+        }
+        packState()
+        pack.setOnClickListener {
+            if (SpeechPack.ready(this)) SpeechPack.delete(this) else SpeechPack.download(this)
+            main.postDelayed(::packState, 200)
+        }
+        probe.setOnClickListener {
+            val k = runCatching { vault.read("apikey") }.getOrNull() ?: return@setOnClickListener
+            probe.isEnabled = false
+            problem.text = "Tekshirilmoqda…"
+            val m = model()
+            voice.execute {
+                val report = GeminiHttp(k).probe(m)
+                main.post {
+                    problem.text = report
+                    probe.isEnabled = true
+                }
+            }
+        }
         style.setOnClickListener {
             d.dismiss()
             looks()
@@ -922,7 +967,7 @@ class MainActivity : Activity() {
             val m = name.text.toString().trim()
             when {
                 k.isNotEmpty() && !KEY.matches(k) -> problem.text = "Kalit to'liq nusxalanmaganga o'xshaydi."
-                k.isEmpty() && !hasKey -> problem.text = "Kalitni kiriting."
+                k.isEmpty() && !hasKey -> d.dismiss()
                 !Gemini.validModel(m) -> problem.text = "Model nomi noto'g'ri."
                 else -> {
                     val ok = runCatching {
@@ -1040,7 +1085,7 @@ class MainActivity : Activity() {
                     problem.text = "Mikrofonga ruxsat bering va yana \"Saqlash\"ni bosing."
                     requestPermissions(need.toTypedArray(), ASK_HANDS)
                 }
-                mode != HandsFree.OFF && runCatching { vault.read("apikey") }.getOrNull() == null -> problem.text = "Avval Gemini kalitini kiriting."
+                mode != HandsFree.OFF && runCatching { vault.read("apikey") }.getOrNull() == null && !SpeechPack.ready(this) -> problem.text = "Avval oflayn nutq modelini yuklang yoki Gemini kalitini kiriting."
                 else -> {
                     if (mode != HandsFree.OFF && need.isNotEmpty()) requestPermissions(need.toTypedArray(), ASK_HANDS)
                     runCatching { quick.write("strict", if (strict.isChecked) "1" else "0") }
@@ -1315,14 +1360,14 @@ class MainActivity : Activity() {
         attachment.text = if (s == null) "" else "Ulashilgan matn qo'shiladi: ${s.length} belgi. Olib tashlash uchun bosing."
         actionLabel()
         list.removeAllViews()
-        if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosib savol bering, yozing yoki buyuring: \"7 ga budilnik qo'y\", \"Azizga qo'ng'iroq qil\", \"… eslab qol\".\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
+        if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosing yoki yozing. Buyruqlar internetsiz ham ishlaydi: \"7 ga budilnik qo'y\", \"Azizga qo'ng'iroq qil\", \"… eslab qol\".\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
         for (l in lines) list.addView(bubble(l), bubbleParams(l))
         val retry = unheard
         if (!busy && retry != null) list.addView(
             button("Gapimni qayta yuborish", false).apply {
                 setOnClickListener {
                     unheard = null
-                    runCatching { vault.read("apikey") }.getOrNull()?.let { heard(it, retry, session.get()) }
+                    heard(runCatching { vault.read("apikey") }.getOrNull(), retry, session.get())
                 }
             },
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
@@ -1330,7 +1375,7 @@ class MainActivity : Activity() {
         val last = lines.lastOrNull()
         if (!busy && player == null && last?.who == BOT) list.addView(
             button("Tinglash", false).apply {
-                setOnClickListener { runCatching { vault.read("apikey") }.getOrNull()?.let { speak(it, last.text) } }
+                setOnClickListener { speak(runCatching { vault.read("apikey") }.getOrNull(), last.text) }
             },
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
         )

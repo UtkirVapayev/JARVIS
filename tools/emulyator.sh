@@ -20,7 +20,7 @@ adb shell settings put global hidden_api_policy 1 || true
 adb shell svc power stayon true
 adb shell input keyevent KEYCODE_WAKEUP; adb shell wm dismiss-keyguard; sleep 1; adb shell input text 1234; adb shell input keyevent KEYCODE_ENTER; sleep 3
 adb logcat -c
-timeout 600 adb shell am instrument -w uz.jarvis.shaxsiy.test/uz.jarvis.app.Check | tee natija/natija.txt
+timeout 1200 adb shell am instrument -w uz.jarvis.shaxsiy.test/uz.jarvis.app.Check | tee natija/natija.txt
 adb logcat -d > natija/logcat.txt
 adb pull /sdcard/Android/data/uz.jarvis.shaxsiy/files/rasm natija/ > /dev/null 2>&1 || true
 echo "--- yiqilishlar"; grep -A25 'FATAL EXCEPTION' natija/logcat.txt | head -60

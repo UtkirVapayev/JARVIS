@@ -44,6 +44,7 @@ class Check : Instrumentation() {
             "kichik ombor" to ::quickStore,
             "zaxira" to ::backup,
             "ochilish va PIN" to ::opens,
+            "kalitsiz buyruqlar" to ::offline,
             "kalit va xato xabari" to ::keyAndError,
             "tasdiq oynasi" to ::approval,
             "ko'rinishlar" to ::looks,
@@ -52,6 +53,7 @@ class Check : Instrumentation() {
             "ovoz bilan to'liq rejim" to ::full,
             "chiqib qaytish" to ::leaveAndReturn,
             "telefon amallari" to ::phone,
+            "oflayn nutq modeli" to ::speechPack,
         )
         for ((name, step) in steps) {
             val e = runCatching(step).exceptionOrNull()
@@ -110,18 +112,60 @@ class Check : Instrumentation() {
         Thread.sleep(2500)
         shot("qulf")
         pin()
-        waitFor("Sozlamalar", 25)
+        waitFor("Salom.", 25)
+        press("Sozlash")
+        waitFor("Sozlamalar", 5)
         shot("sozlamalar")
+        press("Yopish")
+    }
+
+    /** Gemini kaliti yo'q paytda ham oddiy buyruqlar bajarilishi kerak. */
+    private fun offline() {
+        type("soat necha?")
+        press("Yuborish")
+        waitFor(Regex("^Soat [0-9]{2}:[0-9]{2}"), 8)
+        type("Batareya qancha")
+        press("Yuborish")
+        waitFor("Batareya: ", 8)
+        type("bozorga borishni eslab qol")
+        press("Yuborish")
+        waitFor("Eslatma saqlash", 8)
+        Thread.sleep(1000)
+        press("Tasdiqlash")
+        waitFor("Saqlandi", 8)
+        type("eslatmalarimni ko'rsat")
+        press("Yuborish")
+        waitFor(Regex("#[0-9]+: bozorga borish"), 8)
+        type("Amir Temur kim?")
+        press("Yuborish")
+        waitFor("suhbat modeli kerak", 8)
+        type("")
+        shot("oflayn")
+    }
+
+    private fun speechPack() {
+        SpeechPack.download(targetContext)
+        for (i in 0 until 1200) if (SpeechPack.progress != null) Thread.sleep(500) else break
+        check(SpeechPack.ready(targetContext)) { "yuklanmadi: ${SpeechPack.problem}" }
+        val t = System.nanoTime()
+        val said = SpeechPack.transcribe(targetContext, pcm("begona_gap.pcm"))
+        say("      eshitildi: \"$said\" (${(System.nanoTime() - t) / 1_000_000} ms)")
+        check(said.length > 15)
+        SpeechPack.release()
+        val v = LocalVoice(targetContext)
+        say("      telefon ovozi: ${v.speak("Salom")}")
+        v.close()
     }
 
     private fun keyAndError() {
+        press("Sozlash")
+        waitFor("Sozlamalar", 5)
         val fields = views().filterIsInstance<EditText>().filter { it.isShown }
         ui { fields.first { it.hint.toString().contains("kalit", true) }.setText("sinov-uchun-yaroqsiz-kalit-000") }
         press("Saqlash")
         gone("Sozlamalar")
-        waitFor("Salom.", 5)
         shot("suhbat_bosh")
-        type("Salom")
+        type("Amir Temur haqida gapir")
         press("Yuborish")
         // Yaroqsiz kalit yoki internet yo'q: ikkalasida ham tushunarli xabar chiqishi kerak.
         waitFor(Regex("yaroqsiz|rad etildi|qabul qilmadi|ulanib bo'lmadi|serverlari hozir band"), 60)

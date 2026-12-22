@@ -23,6 +23,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import uz.jarvis.core.Agent
 import uz.jarvis.core.BasicTools
+import uz.jarvis.core.Brain
 import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Conversation
 import uz.jarvis.core.EndOfSpeech
@@ -36,10 +37,12 @@ import uz.jarvis.core.Refused
 import uz.jarvis.core.Risk
 import uz.jarvis.core.Speech
 import uz.jarvis.core.Tool
+import uz.jarvis.core.ToolCall
 import uz.jarvis.core.ToolRegistry
+import uz.jarvis.core.TurnResult
+import uz.jarvis.core.Understood
 import uz.jarvis.core.VoicePrint
 import uz.jarvis.core.WakeDetector
-import uz.jarvis.core.Wav
 import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -251,13 +254,12 @@ class WakeService : Service() {
     // ---------------------------------------------------------------- qulflangan holatda javob
 
     private fun answer(quick: Quick, mode: HandsFree, pcm: ShortArray) {
-        val key = quick.text("apikey") ?: return
-        val model = quick.text("model") ?: return
-        val client = GeminiHttp(key)
+        val client = quick.text("apikey")?.let { GeminiHttp(it) }
+        val model = quick.text("model") ?: ""
         http = client
         val vault = Vault(this)
         try {
-            val heard = Speech.parseTranscript(client.send(model, Speech.transcribeRequest(Wav.encode(Voice.bytes(pcm), WakeDetector.RATE))))
+            val heard = Hear.text(this, pcm, client, model)
             if (heard == null) {
                 beep(ToneGenerator.TONE_PROP_NACK)
                 return
@@ -280,11 +282,18 @@ class WakeService : Service() {
                 "Bildirishnoma chiqadi. Foydalanuvchiga telefonni ochib davom etishini ayt."
             }
             if (SystemClock.elapsedRealtime() - talkAt > 300_000) talk = Conversation()
-            val r = Agent(
-                Model { client.send(model, it) }, ToolRegistry(tools), (if (full) mode else HandsFree.LIMITED).approver(),
+            val agent = Agent(
+                Model { (client ?: throw ModelException("Bu savolga suhbat modeli kerak, u esa sozlanmagan.")).send(model, it) }, ToolRegistry(tools), (if (full) mode else HandsFree.LIMITED).approver(),
                 { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV")), true) + if (full) "" else LOCKED },
                 cancelled = { !alive },
-            ).turn(talk, heard)
+            )
+            // Tushunilgan, lekin qulflangan holatda mumkin bo'lmagan buyruq ekranga o'tkaziladi.
+            val u = Brain.understand(heard, LocalDateTime.now()).let { x ->
+                if (x is Understood.Command && tools.none { it.name == x.call.name }) Understood.Command(ToolCall(null, "continue_on_screen", emptyMap())) else x
+            }
+            val r = (if (u != null) agent.offline(talk, heard, u) else agent.turn(talk, heard)).let {
+                if (u != null && toScreen) TurnResult(it.conversation, "Buni ekranda davom ettiramiz. Bildirishnomani bosing.") else it
+            }
             talk = r.conversation
             talkAt = SystemClock.elapsedRealtime()
             // Android fondagi ilovaga oyna ochishni taqiqlaydi: bir bosishlik bildirishnoma beramiz.
@@ -302,18 +311,28 @@ class WakeService : Service() {
         } catch (e: ModelException) {
             Ears.status = e.message.orEmpty()
             beep(ToneGenerator.TONE_PROP_NACK)
+            runCatching { say(null, e.message.orEmpty()) }
         } finally {
             vault.lock()
             http = null
+            SpeechPack.release()
         }
     }
 
-    private fun say(client: GeminiHttp, text: String) {
+    private fun say(client: GeminiHttp?, text: String) {
         if (Speech.spoken(text).isEmpty()) return
         val p = Player(this)
         player = p
         try {
-            p.play(Speech.parseAudio(client.send(Speech.TTS_MODEL, Speech.speakRequest(text))))
+            val pcm = client?.let { c -> runCatching { Speech.parseAudio(c.send(Speech.TTS_MODEL, Speech.speakRequest(text))) }.getOrNull() }
+            if (pcm != null) p.play(pcm) else {
+                val local = LocalVoice(this)
+                try {
+                    local.speak(text)
+                } finally {
+                    local.close()
+                }
+            }
         } finally {
             player = null
         }
@@ -367,7 +386,7 @@ class WakeService : Service() {
         /** Faqat oyna ko'rinib turganda chaqiriladi: Android fonda mikrofon xizmatini boshlashga ruxsat bermaydi. */
         fun sync(c: Context) {
             val q = Quick(c)
-            val want = HandsFree.of(q.text("mode")) != HandsFree.OFF && q.read("print") != null && q.text("apikey") != null &&
+            val want = HandsFree.of(q.text("mode")) != HandsFree.OFF && q.read("print") != null && (q.text("apikey") != null || SpeechPack.ready(c)) &&
                 c.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val i = Intent(c, WakeService::class.java)
             if (want && !Ears.running) runCatching { c.startForegroundService(i) } else if (!want) c.stopService(i)

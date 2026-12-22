@@ -63,6 +63,17 @@ class Agent(
         throw ModelException("Vazifa juda ko'p qadam talab qildi, to'xtatildi.")
     }
 
+    /** Oflayn tushunilgan buyruq: modelsiz, lekin o'sha siyosat va tasdiq orqali. */
+    fun offline(before: Conversation, userText: String, u: Understood): TurnResult {
+        val text = when (u) {
+            is Understood.Say -> u.text
+            is Understood.Command -> Brain.answer(u.call.name, execute(u.call, before.tainted))
+        }
+        check()
+        val said = mapOf("role" to "model", "parts" to listOf(mapOf("text" to text)))
+        return TurnResult(Conversation(trim(before.contents) + Gemini.userText(userText) + said, before.tainted), text)
+    }
+
     private fun execute(c: ToolCall, tainted: Boolean): String {
         val tool = tools[c.name]
         if (tool == null) {
