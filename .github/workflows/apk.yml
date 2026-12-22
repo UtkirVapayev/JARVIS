@@ -32,9 +32,9 @@ jobs:
           gradle-version: "9.6.0"
           cache-disabled: true
       - name: Himoya va moslik testlari
-        run: gradle --no-daemon :core:test
+        run: bash tools/gradle.sh :core:test
       - name: Lint va yig'ish
-        run: gradle --no-daemon :app:lintRelease :app:assembleRelease -Pbuild="$GITHUB_RUN_NUMBER"
+        run: bash tools/gradle.sh :app:lintRelease :app:assembleRelease -Pbuild="$GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: imzosiz-ornatilmaydi
@@ -64,7 +64,7 @@ jobs:
           gradle-version: "9.6.0"
           cache-disabled: true
       - name: Sinov APK'lari
-        run: gradle --no-daemon :app:assembleRelease :app:assembleReleaseAndroidTest -Pemulyator
+        run: bash tools/gradle.sh :app:assembleRelease :app:assembleReleaseAndroidTest -Pemulyator
       - name: KVM
         run: sudo chmod 666 /dev/kvm
       - name: Ochib, bosib chiqish
