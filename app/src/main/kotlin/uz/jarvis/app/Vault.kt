@@ -5,12 +5,12 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import android.util.AtomicFile
 import uz.jarvis.core.Sealed
 import java.io.File
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -130,7 +130,8 @@ class Vault(context: Context) {
         // Alohida xavfsizlik chipi (StrongBox) bo'lsa, kalit o'sha yerda yaratiladi.
         return try {
             generate(true)
-        } catch (e: StrongBoxUnavailableException) {
+        } catch (e: ProviderException) {
+            // StrongBoxUnavailableException ham shu turdan; ayrim telefonlar umumiyroq xato beradi.
             generate(false)
         }
     }

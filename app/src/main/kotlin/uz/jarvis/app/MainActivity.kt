@@ -6,6 +6,8 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -91,7 +93,7 @@ class MainActivity : Activity() {
     private val voice = Executors.newSingleThreadExecutor()
 
     /** Har qulflashda oshadi. Eski ish natijasi yangi seansga tusha olmaydi. */
-    private val session = AtomicInteger()
+    internal val session = AtomicInteger()
 
     private lateinit var vault: Vault
     private lateinit var notes: Notes
@@ -147,6 +149,9 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        Crash.watch(this)
+        // Oyna asosi shu yerda yaratiladi. Busiz insetsController ilovani ochilishida yiqitadi.
+        window.decorView
         protect(window)
         vault = Vault(this)
         quick = Quick(this)
@@ -439,7 +444,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun host(s: Int) = object : AndroidPhone.Host {
+    internal fun host(s: Int) = object : AndroidPhone.Host {
         override fun contactsAllowed(): Boolean {
             if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) return true
             return await(s, false) { f ->
@@ -477,7 +482,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun confirm(p: Proposal, s: Int): Boolean = await(s, false) { approval(p, it) }
+    internal fun confirm(p: Proposal, s: Int): Boolean = await(s, false) { approval(p, it) }
 
     private fun approval(p: Proposal, answer: CompletableFuture<Boolean>) {
         val strong = p.decision == Decision.BIOMETRIC
@@ -868,6 +873,15 @@ class MainActivity : Activity() {
             addView(label(lastBackup(), 14f, MUTED), gap(12))
             addView(save, gap(4))
             addView(open, gap(4))
+            Crash.last(context)?.let { report ->
+                addView(button("Oxirgi xato hisobotini nusxalash", false).apply {
+                    setOnClickListener {
+                        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Jarvis xatosi", report))
+                        Crash.clear(context)
+                        toast("Nusxalandi. Unda shaxsiy ma'lumot yo'q, faqat xato joyi.")
+                    }
+                }, gap(4))
+            }
         }
         val d = AlertDialog.Builder(this, dialogStyle())
             .setTitle("Sozlamalar")
@@ -1185,7 +1199,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- ko'rinish
 
     private fun build(): View {
-        window.insetsController?.setSystemBarsAppearance(if (look.light) LIGHT_BARS else 0, LIGHT_BARS)
+        window.decorView.windowInsetsController?.setSystemBarsAppearance(if (look.light) LIGHT_BARS else 0, LIGHT_BARS)
         lockHud = HudView(this, look).apply {
             mood = Mood.LOCKED
             setOnClickListener { lockButton.performClick() }
