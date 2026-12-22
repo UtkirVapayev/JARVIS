@@ -24,18 +24,23 @@ class Param(
     val range: LongRange = Long.MIN_VALUE..Long.MAX_VALUE,
 )
 
+/** Aniqlangan amal: ko'rsatilgan narsa va bajariladigan narsa bitta joyda bog'lanadi. */
+class Plan(val details: List<Pair<String, String>>, val run: () -> String)
+
 class Tool(
     val name: String,
     /** Tasdiq oynasidagi sarlavha. Buni model emas, dastur yozadi. */
     val title: String,
     val description: String,
     val risk: Risk,
-    /** Shaxsiy ma'lumot o'qiydimi: ishonchsiz matndan keyin tasdiq so'raladi. */
-    val readsPrivate: Boolean = false,
+    /** SAFE, lekin suhbatda ishonchsiz matn bo'lsa tasdiq so'raladi. */
+    val guarded: Boolean = false,
     val params: List<Param> = emptyList(),
     /** Tasdiq oynasiga dastur qo'shadigan ma'lumot, masalan o'chiriladigan matnning o'zi. */
     val preview: (Args) -> List<Pair<String, String>> = { emptyList() },
-    val run: (Args) -> String,
+    /** Bajarishdan oldin aniqlash kerak bo'lsa (ism -> raqam). Berilmasa, [run] ishlatiladi. */
+    val plan: ((Args) -> Plan)? = null,
+    val run: (Args) -> String = { throw IllegalStateException() },
 ) {
     init {
         require(NAME.matches(name)) { "vosita nomi noto'g'ri: $name" }

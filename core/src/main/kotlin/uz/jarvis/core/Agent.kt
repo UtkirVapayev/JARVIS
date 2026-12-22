@@ -22,7 +22,7 @@ class Conversation(
 
 enum class Outcome { DONE, DENIED, REJECTED, FAILED }
 
-class AuditEntry(val tool: String, val title: String, val decision: Decision?, val outcome: Outcome)
+class AuditEntry(val tool: String, val title: String, val decision: Decision?, val outcome: Outcome, val detail: String = "")
 
 class TurnResult(val conversation: Conversation, val text: String)
 
@@ -76,25 +76,43 @@ class Agent(
             return "RAD ETILDI: ${e.message}"
         }
         val decision = Policy.decide(tool, tainted)
+        fun note(o: Outcome, detail: String = "") = audit(AuditEntry(tool.name, tool.title, decision, o, detail))
+        val plan = try {
+            tool.plan?.invoke(args) ?: Plan(
+                tool.params.filter { args.has(it.name) }.map { it.label to args.raw(it.name).toString() } + tool.preview(args),
+            ) { tool.run(args) }
+        } catch (e: BadArguments) {
+            note(Outcome.REJECTED)
+            return "RAD ETILDI: ${e.message}"
+        } catch (e: Refused) {
+            note(Outcome.FAILED, e.message.orEmpty())
+            return "BAJARILMADI: ${e.message}"
+        } catch (e: Exception) {
+            note(Outcome.FAILED)
+            return "XATO: amalni tayyorlab bo'lmadi."
+        }
+        check()
+        val shown = plan.details.map { it.first to Safe.visible(it.second) }
         if (decision != Decision.ALLOW) {
             val ok = try {
-                val shown = tool.params.filter { args.has(it.name) }.map { it.label to args.raw(it.name).toString() } +
-                    tool.preview(args)
-                approver.approve(Proposal(tool.title, shown.map { it.first to Safe.visible(it.second) }, decision, tainted))
+                approver.approve(Proposal(tool.title, shown, decision, tainted))
             } catch (e: Exception) {
                 false
             }
             check()
             if (!ok) {
-                audit(AuditEntry(tool.name, tool.title, decision, Outcome.DENIED))
+                note(Outcome.DENIED)
                 return "BAJARILMADI: foydalanuvchi tasdiqlamadi. Qayta urinma."
             }
         }
         check()
         return try {
-            tool.run(args).also { audit(AuditEntry(tool.name, tool.title, decision, Outcome.DONE)) }
+            plan.run().also { note(Outcome.DONE, shown.joinToString(", ") { d -> Safe.oneLine(d.second, 40) }) }
+        } catch (e: Refused) {
+            note(Outcome.FAILED, e.message.orEmpty())
+            "BAJARILMADI: ${e.message}"
         } catch (e: Exception) {
-            audit(AuditEntry(tool.name, tool.title, decision, Outcome.FAILED))
+            note(Outcome.FAILED)
             "XATO: amal bajarilmadi (${e.javaClass.simpleName})."
         }
     }

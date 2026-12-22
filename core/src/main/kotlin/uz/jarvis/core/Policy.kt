@@ -14,7 +14,7 @@ object Policy {
     fun decide(tool: Tool, tainted: Boolean): Decision = when (tool.risk) {
         Risk.CRITICAL -> Decision.BIOMETRIC
         Risk.CONFIRM -> if (tainted) Decision.BIOMETRIC else Decision.CONFIRM
-        Risk.SAFE -> if (tainted && tool.readsPrivate) Decision.CONFIRM else Decision.ALLOW
+        Risk.SAFE -> if (tainted && tool.guarded) Decision.CONFIRM else Decision.ALLOW
     }
 }
 

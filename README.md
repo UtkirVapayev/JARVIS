@@ -1,6 +1,6 @@
 # Jarvis: shaxsiy Android yordamchi
 
-Matnli va ovozli suhbat, shifrlangan xotira, parolli zaxira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
+Matnli va ovozli suhbat, telefon amallari (budilnik, taymer, taqvim, qo'ng'iroq, SMS, ilova, xarita, chiroq, ovoz), shifrlangan xotira, parolli zaxira va himoya qatlami. Android 11 va undan yangi, ekran qulfi o'rnatilgan telefon kerak.
 
 ## O'rnatish
 
@@ -13,15 +13,17 @@ Matnli va ovozli suhbat, shifrlangan xotira, parolli zaxira va himoya qatlami. A
 | Xavf | Himoya | Joyi |
 |---|---|---|
 | AI aldanib, o'zboshimchalik qiladi | Model faqat taklif qiladi. Ruxsatni kod beradi, tasdiqni faqat ekran | `core/Policy.kt`, `core/Agent.kt` |
-| Sahifa yoki xabar ichida yashirin buyruq | Ulashilgan matn belgilanadi, shundan keyin har bir o'zgartirish barmoq izi so'raydi | `core/Policy.kt` |
+| Sahifa yoki xabar ichida yashirin buyruq | Ulashilgan matn belgilanadi, shundan keyin xotirani o'zgartirish barmoq izi, telefon amallari tasdiq so'raydi | `core/Policy.kt` |
 | Tasdiq oynasida boshqa narsa ko'rsatish | Aynan bajariladigan qiymat ko'rsatiladi, ko'rinmas belgilar ochiladi | `core/Safe.kt` |
 | Telefon o'g'irlansa | AES-256-GCM. Kalit Android Keystore'da, faqat barmoq izi yoki ekran qulfidan keyin ishlaydi. Ilovadan chiqilsa, darhol qulflanadi | `app/Vault.kt` |
 | Tarmoqni tinglash | Bitta manzil, faqat HTTPS, foydalanuvchi sertifikatlariga ishonilmaydi, ochiq port yo'q | `app/GeminiHttp.kt` |
 | Ekranni yozib olish, ustidan oyna chizish | `FLAG_SECURE`, Android 12+ da begona oynalar yashiriladi | `app/MainActivity.kt` |
 | Zararli kutubxona | Ilovada tashqi kutubxona yo'q (Kotlin standart kutubxonasidan tashqari) | `app/build.gradle.kts` |
+| O'zboshimcha qo'ng'iroq yoki SMS | Ilovada bunday ruxsat yo'q. Oyna tayyorlanadi, tugmani foydalanuvchi bosadi. `*` va `#` li xizmat kodlari bloklangan | `core/Phone.kt` |
+| Kontaktlar tarqalishi | Ism telefonning o'zida qidiriladi, ro'yxat va raqamlar modelga berilmaydi | `core/Names.kt`, `app/AndroidPhone.kt` |
 | Ovoz yashirin yozilishi | Mikrofon faqat "Gapirish" va "Tugatish" orasida ishlaydi, ko'pi bilan 60 soniya. Yozuv faylga tushmaydi, qulflansa o'chadi | `app/Audio.kt` |
 | Telefon yo'qolishi | Parol bilan shifrlangan zaxira (AES-256-GCM, PBKDF2 600 000) | `core/Backup.kt` |
-| Ruxsatlar sezilmay ko'payishi | CI to'rtta ruxsatdan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
+| Ruxsatlar sezilmay ko'payishi | CI oltita ruxsatdan boshqasini ko'rsa, APK chiqarmaydi | `.github/workflows/apk.yml` |
 
 ## Nimadan himoya qilmaydi
 
@@ -61,4 +63,6 @@ Ilovani telefondan o'chirsangiz, ekran qulfini butunlay olib tashlasangiz yoki t
 - [ ] Yangi versiya eskisining ustidan o'rnatiladi va eslatmalar joyida qoladi.
 - [ ] "Gapirish" → savol → "Tugatish": gap o'zbekcha to'g'ri yoziladi va javob ovozda o'qiladi.
 - [ ] Zaxira olinadi; "Zaxiradan tiklash" noto'g'ri parolni rad etadi, to'g'risida eslatmalarni qaytaradi.
+- [ ] "Ertalab 7 ga budilnik qo'y": Soat ilovasida paydo bo'ladi.
+- [ ] "… ga qo'ng'iroq qil": to'g'ri raqam terish oynasida turadi, o'zi qo'ng'iroq qilmaydi.
 - [ ] Internet o'chiq bo'lsa, tushunarli xabar chiqadi va savol yo'qolmaydi.

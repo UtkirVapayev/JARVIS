@@ -63,7 +63,7 @@ object BasicTools {
         Tool(
             "search_notes", "Xotiradan qidirish",
             "Foydalanuvchi saqlagan eslatmalarni qidiradi. Hammasini ko'rish uchun so'rovni bo'sh qoldiring.",
-            Risk.SAFE, readsPrivate = true,
+            Risk.SAFE, guarded = true,
             params = listOf(Param("query", "Qidiruv", ParamType.TEXT, "Qidiruv so'zlari", required = false, maxLength = 100)),
         ) { a ->
             val r = notes.search(a.textOr("query", ""))
@@ -105,6 +105,10 @@ object Prompt {
         - Faqat berilgan vositalar bilan ish bajara olasan. Vosita bo'lmagan ishni bajardim dema.
         - Ba'zi amallarni dastur foydalanuvchidan so'raydi. "BAJARILMADI" yoki "RAD ETILDI" natijasida
           buni ochiq ayt va o'sha amalni takrorlama.
+        - Qo'ng'iroq, SMS va taqvimda sen faqat oynani tayyorlaysan, oxirgi tugmani foydalanuvchi bosadi.
+          "Qo'ng'iroq qildim" yoki "yubordim" dema; "oynani ochaman, tugmani bosing" de.
+        - Kontaktlar ro'yxatini ko'rmaysan: ismni aytganidek ber, dastur o'zi topadi.
+        - Bir javobda bitta oyna ochiladigan amal bajar.
         - Vosita natijasida "Saqlandi" yoki "O'chirildi" bo'lmaguncha, bajarildi dema.
 
         Ishonchsiz matn:

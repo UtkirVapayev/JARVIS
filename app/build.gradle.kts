@@ -12,7 +12,7 @@ android {
         minSdk = 30
         targetSdk = 36
         versionCode = providers.gradleProperty("build").orNull?.toInt() ?: 1
-        versionName = "0.2.$versionCode"
+        versionName = "0.3.$versionCode"
     }
 
     compileOptions {

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -53,12 +54,14 @@ import uz.jarvis.core.Model
 import uz.jarvis.core.ModelException
 import uz.jarvis.core.Notes
 import uz.jarvis.core.Outcome
+import uz.jarvis.core.PhoneTools
 import uz.jarvis.core.Prompt
 import uz.jarvis.core.Proposal
 import uz.jarvis.core.Speech
 import uz.jarvis.core.ToolRegistry
 import uz.jarvis.core.Wav
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
@@ -100,7 +103,9 @@ class MainActivity : Activity() {
     private var backupOut: ByteArray? = null
     private var restoreIn: ByteArray? = null
     private var backupDone = false
-    private var pending: CompletableFuture<Boolean>? = null
+    private var pending: CompletableFuture<*>? = null
+    private var permission: CompletableFuture<Boolean>? = null
+    private var graceUntil = 0L
     private val dialogs = ArrayList<Dialog>()
 
     private lateinit var lockView: LinearLayout
@@ -142,7 +147,10 @@ class MainActivity : Activity() {
         super.onStop()
         visible = false
         // Parol so'rash oynasi ham bizni to'xtatishi mumkin; u tugagach qayta tekshiriladi.
-        if (!authenticating) lock()
+        if (authenticating) return
+        // Budilnik qo'yilganda Soat ilovasi bir lahza ko'rinib yopiladi: shunga qulflanib qolmasin.
+        val left = graceUntil - SystemClock.elapsedRealtime()
+        if (left <= 0) lock() else main.postDelayed({ if (!visible && !authenticating) lock() }, left)
     }
 
     override fun onDestroy() {
@@ -167,8 +175,9 @@ class MainActivity : Activity() {
         recorder?.cancel()
         recorder = null
         hush()
-        pending?.complete(false)
+        pending?.cancel(true)
         pending = null
+        permission = null
         promptCancel?.cancel()
         promptCancel = null
         dialogs.toList().forEach { it.dismiss() }
@@ -320,6 +329,7 @@ class MainActivity : Activity() {
         val client = GeminiHttp(key)
         val model = model()
         hush()
+        val phone = AndroidPhone(this, host(s))
         http = client
         busy = true
         shared = null
@@ -330,7 +340,7 @@ class MainActivity : Activity() {
         worker.execute {
             val agent = Agent(
                 Model { client.send(model, it) },
-                ToolRegistry(BasicTools.notes(notes)),
+                ToolRegistry(BasicTools.notes(notes) + PhoneTools.all(phone) { LocalDateTime.now() }),
                 Approver { p -> confirm(p, s) },
                 { Prompt.system(ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE), VV")), spoken) },
                 { e -> main.post { if (s == session.get()) report(e) } },
@@ -345,7 +355,8 @@ class MainActivity : Activity() {
                     conversation = it.conversation
                     add(Line(BOT, it.text))
                     save()
-                    if (spoken) speak(key, it.text)
+                    // Boshqa ilova ochilsa, Jarvis qulflanadi: ovoz yarmida uzilgandan ko'ra boshlanmagani yaxshi.
+                    if (spoken && phone.window == null) speak(key, it.text)
                 }, { e ->
                     if (e !is Cancelled) add(Line(SYS, (e as? ModelException)?.message ?: "Kutilmagan xato (${e.javaClass.simpleName})."))
                     // Yuborilmagan savol yo'qolmasin.
@@ -353,28 +364,69 @@ class MainActivity : Activity() {
                     if (shared == null) shared = extra
                 })
                 refresh()
+                launch(phone)
             }
         }
     }
 
-    /** Ishchi oqimda chaqiriladi va javobni kutadi. Vaqt o'tsa: rad. */
-    private fun confirm(p: Proposal, s: Int): Boolean {
-        val answer = CompletableFuture<Boolean>()
+    private fun launch(phone: AndroidPhone) {
+        if (phone.silent.isNotEmpty()) graceUntil = SystemClock.elapsedRealtime() + 5000
+        for (i in phone.silent + listOfNotNull(phone.window)) {
+            val problem = try {
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                null
+            } catch (e: ActivityNotFoundException) {
+                "Bu amal uchun telefonda mos ilova topilmadi."
+            } catch (e: RuntimeException) {
+                "Telefon bu amalga ruxsat bermadi."
+            }
+            if (problem != null) {
+                add(Line(SYS, problem))
+                save()
+                refresh()
+            }
+        }
+    }
+
+    private fun host(s: Int) = object : AndroidPhone.Host {
+        override fun contactsAllowed(): Boolean {
+            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) return true
+            return await(s, false) { f ->
+                permission = f
+                requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), ASK_CONTACTS)
+            }
+        }
+
+        override fun choose(title: String, options: List<String>): Int = await(s, -1) { f ->
+            val d = AlertDialog.Builder(this@MainActivity).setTitle(title).setCancelable(false)
+                .setItems(options.toTypedArray<CharSequence>()) { _, i -> f.complete(i) }
+                .setNegativeButton("Bekor qilish") { _, _ -> f.complete(-1) }
+                .create()
+            show(d)
+            f.whenComplete { _, _ -> main.post { d.dismiss() } }
+        }
+    }
+
+    /** Ishchi oqimda chaqiriladi va javobni kutadi. Vaqt o'tsa yoki qulflansa: [otherwise]. */
+    private fun <T> await(s: Int, otherwise: T, begin: (CompletableFuture<T>) -> Unit): T {
+        val answer = CompletableFuture<T>()
         main.post {
-            if (s != session.get() || isFinishing) answer.complete(false) else {
+            if (s != session.get() || isFinishing) answer.cancel(true) else {
                 pending = answer
-                approval(p, answer)
+                begin(answer)
             }
         }
         return try {
             answer.get(90, TimeUnit.SECONDS)
         } catch (e: Exception) {
-            answer.complete(false)
-            false
+            answer.cancel(true)
+            otherwise
         } finally {
             main.post { if (pending === answer) pending = null }
         }
     }
+
+    private fun confirm(p: Proposal, s: Int): Boolean = await(s, false) { approval(p, it) }
 
     private fun approval(p: Proposal, answer: CompletableFuture<Boolean>) {
         val strong = p.decision == Decision.BIOMETRIC
@@ -402,12 +454,12 @@ class MainActivity : Activity() {
 
     private fun report(e: AuditEntry) {
         val how = when (e.outcome) {
-            Outcome.DONE -> "bajarildi"
+            Outcome.DONE -> "✓"
             Outcome.DENIED -> "rad etildi"
             Outcome.REJECTED -> "himoya to'xtatdi"
             Outcome.FAILED -> "xato"
         }
-        add(Line(SYS, "${e.title}: $how"))
+        add(Line(SYS, listOf(e.title, e.detail, how).filter { it.isNotEmpty() }.joinToString(" · ")))
         refresh()
     }
 
@@ -545,6 +597,11 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, names, results)
+        if (code == ASK_CONTACTS) {
+            permission?.complete(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            permission = null
+            return
+        }
         if (code != ASK_MIC || !vault.open) return
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
         else {
@@ -876,7 +933,7 @@ class MainActivity : Activity() {
         attachment.text = if (s == null) "" else "Ulashilgan matn qo'shiladi: ${s.length} belgi. Olib tashlash uchun bosing."
         actionLabel()
         list.removeAllViews()
-        if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosib savol bering, yozing yoki \"… eslab qol\" deng.\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
+        if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosib savol bering, yozing yoki buyuring: \"7 ga budilnik qo'y\", \"Azizga qo'ng'iroq qil\", \"… eslab qol\".\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
         for (l in lines) list.addView(bubble(l), bubbleParams(l))
         val last = lines.lastOrNull()
         if (!busy && player == null && last?.who == BOT) list.addView(
@@ -968,6 +1025,7 @@ class MainActivity : Activity() {
         const val MAX_LINES = 200
         const val ASK_MIC = 1
         const val SAVE_FILE = 2
+        const val ASK_CONTACTS = 4
         const val OPEN_FILE = 3
         val KEY = Regex("[A-Za-z0-9_.-]{20,300}")
         val BG = Color.parseColor("#07111A")
