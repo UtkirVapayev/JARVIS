@@ -244,6 +244,7 @@ class Check : Instrumentation() {
         press("Qo'lsiz rejim va ovozim")
         press(Regex("^Cheklangan"))
         press("Saqlash")
+        Thread.sleep(1500)
         listening()
     }
 
@@ -272,7 +273,7 @@ class Check : Instrumentation() {
     }
 
     private fun listening() {
-        for (i in 0 until 40) if (Ears.running) break else Thread.sleep(250)
+        for (i in 0 until 100) if (Ears.running) break else Thread.sleep(250)
         Thread.sleep(5000)
         check(Ears.running) { "tinglash ishlamadi: ${Ears.status}" }
         check(!Ears.status.startsWith("Tinglash to'xtadi")) { Ears.status }
@@ -411,6 +412,9 @@ class Check : Instrumentation() {
 
     /** Ilova o'zini o'zi chizadi: tizim skrinshoti FLAG_SECURE tufayli qora bo'lar edi. */
     private fun shot(name: String) {
+        // Yangi oyna joylashib bo'lsin.
+        Thread.sleep(700)
+        waitForIdleSync()
         layout(name)
         val roots = ui { WindowInspector.getGlobalWindowViews() }
         val b = ui {

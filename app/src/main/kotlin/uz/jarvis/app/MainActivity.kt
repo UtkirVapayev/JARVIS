@@ -1125,11 +1125,18 @@ class MainActivity : Activity() {
             toast("Qo'lsiz rejimni yoqib bo'lmadi.")
         }
         // Eski xizmat mikrofonni bo'shatishi uchun.
-        main.postDelayed({
-            if (visible) WakeService.sync(this)
-            main.postDelayed({ if (vault.open) actionLabel() }, 800)
-        }, 700)
+        restartEars(0)
         if (ok) toast(if (mode == HandsFree.OFF) "Qo'lsiz rejim o'chirildi." else "Yoqildi. \"Jarvis\" deb chaqirib ko'ring.")
+    }
+
+    /** Eski xizmat to'liq to'xtaguncha kutadi: aks holda yangisi boshlanmay qolardi. */
+    private fun restartEars(n: Int) {
+        main.postDelayed({
+            if (Ears.running && n < 30) restartEars(n + 1) else {
+                if (visible) WakeService.sync(this)
+                main.postDelayed({ if (vault.open) actionLabel() }, 800)
+            }
+        }, 400)
     }
 
     /** Olti marta "Jarvis" va uch gap: chaqiruvni tekshirish va ovoz izi uchun. */
