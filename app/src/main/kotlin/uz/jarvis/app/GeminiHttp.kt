@@ -1,7 +1,11 @@
 package uz.jarvis.app
 
+import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Gemini
+import uz.jarvis.core.HttpFailure
 import uz.jarvis.core.ModelException
+import uz.jarvis.core.Router
+import uz.jarvis.core.Speech
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -10,7 +14,7 @@ import javax.net.ssl.HttpsURLConnection
 import kotlin.concurrent.thread
 
 /** Ilovaning yagona tarmoq nuqtasi: bitta manzil, faqat HTTPS, yo'naltirishlarsiz. */
-class GeminiHttp(private val apiKey: String) {
+class GeminiHttp(private val apiKey: String, private val waiting: () -> Unit = {}) {
     @Volatile private var current: HttpsURLConnection? = null
     @Volatile private var stopped = false
 
@@ -21,7 +25,16 @@ class GeminiHttp(private val apiKey: String) {
         thread(name = "uzish") { runCatching { c.disconnect() } }
     }
 
-    fun send(model: String, requestJson: String): String {
+    fun send(model: String, requestJson: String): String = try {
+        (if (model == Speech.TTS_MODEL) Router.speech else Router.text).run(model, requestJson, {
+            if (stopped) throw Cancelled()
+            waiting()
+        }, ::once)
+    } catch (e: HttpFailure) {
+        throw ModelException(Router.explain(e, model))
+    }
+
+    private fun once(model: String, requestJson: String): String {
         if (!Gemini.validModel(model)) throw ModelException("Model nomi noto'g'ri.")
         val c = URL("https://$HOST/v1beta/models/$model:generateContent").openConnection() as HttpsURLConnection
         current = c
@@ -40,7 +53,7 @@ class GeminiHttp(private val apiKey: String) {
             c.setFixedLengthStreamingMode(body.size)
             c.outputStream.use { it.write(body) }
             val code = c.responseCode
-            if (code != 200) throw ModelException(explain(code, model))
+            if (code != 200) throw HttpFailure(code, c.errorStream?.use { runCatching { Router.reason(readLimited(it)) }.getOrNull() })
             return c.inputStream.use(::readLimited)
         } catch (e: IOException) {
             throw ModelException("Internetga ulanib bo'lmadi. Aloqani tekshirib, qayta urinib ko'ring.")
@@ -59,15 +72,6 @@ class GeminiHttp(private val apiKey: String) {
             o.write(b, 0, n)
             if (o.size() > MAX) throw ModelException("Server javobi juda katta.")
         }
-    }
-
-    private fun explain(code: Int, model: String) = when (code) {
-        400 -> "Gemini so'rovni qabul qilmadi (400). Kalit yoki model nomini Sozlamalarda tekshiring."
-        401, 403 -> "Gemini kaliti rad etildi ($code). Sozlamalarda kalitni yangilang."
-        404 -> "\"$model\" modeli topilmadi. Sozlamalarda boshqa model yozing."
-        429 -> "Gemini limiti tugadi. Birozdan keyin qayta urinib ko'ring."
-        in 500..599 -> "Gemini serverida nosozlik ($code). Birozdan keyin urinib ko'ring."
-        else -> "Kutilmagan javob ($code)."
     }
 
     private companion object {

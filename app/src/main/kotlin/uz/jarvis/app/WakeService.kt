@@ -23,6 +23,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import uz.jarvis.core.Agent
 import uz.jarvis.core.BasicTools
+import uz.jarvis.core.Cancelled
 import uz.jarvis.core.Conversation
 import uz.jarvis.core.EndOfSpeech
 import uz.jarvis.core.HandsFree
@@ -296,6 +297,8 @@ class WakeService : Service() {
                 tell("Bajarish uchun bosing", heard, PendingIntent.getActivity(this, 10 + n, i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), FLAGS), 10 + n)
             }
             say(client, r.text)
+        } catch (e: Cancelled) {
+            // xizmat to'xtatildi
         } catch (e: ModelException) {
             Ears.status = e.message.orEmpty()
             beep(ToneGenerator.TONE_PROP_NACK)

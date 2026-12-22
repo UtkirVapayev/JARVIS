@@ -124,7 +124,7 @@ class Check : Instrumentation() {
         type("Salom")
         press("Yuborish")
         // Yaroqsiz kalit yoki internet yo'q: ikkalasida ham tushunarli xabar chiqishi kerak.
-        waitFor(Regex("rad etildi|qabul qilmadi|ulanib bo'lmadi"), 60)
+        waitFor(Regex("yaroqsiz|rad etildi|qabul qilmadi|ulanib bo'lmadi|serverlari hozir band"), 60)
         type("")
         shot("suhbat_xato")
     }

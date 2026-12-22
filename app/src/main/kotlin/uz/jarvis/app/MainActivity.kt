@@ -119,6 +119,9 @@ class MainActivity : Activity() {
     // Ikkalasi ham shifrlangan baytlar: fayl tanlash oynasi ilovani qulflasa ham, saqlab turish xavfsiz.
     private var backupOut: ByteArray? = null
     private var restoreIn: ByteArray? = null
+
+    /** Google band bo'lib matnga aylanmagan gap: qayta gapirmasdan yuborish uchun, faqat xotirada. */
+    private var unheard: ByteArray? = null
     private var backupDone = false
     private var pending: CompletableFuture<*>? = null
     private var permission: CompletableFuture<Boolean>? = null
@@ -224,6 +227,7 @@ class MainActivity : Activity() {
         vault.lock()
         conversation = Conversation()
         lines.clear()
+        unheard = null
         busy = false
         input.setText("")
         list.removeAllViews()
@@ -382,7 +386,7 @@ class MainActivity : Activity() {
     private fun ask(key: String, question: String, typed: String, extra: String?, spoken: Boolean) {
         val before = conversation
         val s = session.get()
-        val client = GeminiHttp(key)
+        val client = GeminiHttp(key, ::serverBusy)
         val model = model()
         hush()
         val phone = AndroidPhone(this, host(s))
@@ -587,7 +591,7 @@ class MainActivity : Activity() {
             refresh()
             return
         }
-        val client = GeminiHttp(key)
+        val client = GeminiHttp(key, ::serverBusy)
         val model = model()
         http = client
         busy = true
@@ -599,6 +603,7 @@ class MainActivity : Activity() {
                 busy = false
                 http = null
                 val text = r.getOrNull()
+                unheard = if (r.isFailure) pcm else null
                 if (text != null) ask(key, text, text, null, true) else {
                     val e = r.exceptionOrNull()
                     add(Line(SYS, if (e == null) "Gapingizni tushunmadim. Yana bir marta ayting." else (e as? ModelException)?.message ?: "Ovozni o'qib bo'lmadi."))
@@ -608,10 +613,15 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Ishchi oqimda chaqiriladi. */
+    private fun serverBusy() {
+        main.post { if (busy) hudText.text = "Google band, qayta urinyapman…" }
+    }
+
     private fun speak(key: String, text: String) {
         if (Speech.spoken(text).isEmpty()) return
         hush()
-        val client = GeminiHttp(key)
+        val client = GeminiHttp(key, ::serverBusy)
         val p = Player(this) { hud.level = it }
         speaking = client
         player = p
@@ -1307,6 +1317,16 @@ class MainActivity : Activity() {
         list.removeAllViews()
         if (lines.isEmpty()) list.addView(label("Salom. \"Gapirish\"ni bosib savol bering, yozing yoki buyuring: \"7 ga budilnik qo'y\", \"Azizga qo'ng'iroq qil\", \"… eslab qol\".\n\nBoshqa ilovadagi matnni tahlil qilish uchun uni \"Ulashish\" orqali Jarvis'ga yuboring.", 16f, MUTED), gap(24))
         for (l in lines) list.addView(bubble(l), bubbleParams(l))
+        val retry = unheard
+        if (!busy && retry != null) list.addView(
+            button("Gapimni qayta yuborish", false).apply {
+                setOnClickListener {
+                    unheard = null
+                    runCatching { vault.read("apikey") }.getOrNull()?.let { heard(it, retry, session.get()) }
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
+        )
         val last = lines.lastOrNull()
         if (!busy && player == null && last?.who == BOT) list.addView(
             button("Tinglash", false).apply {

@@ -15,7 +15,7 @@ android {
         // Emulyator sinovi uchun x86_64 qo'shiladi; telefonga beriladigan APK'da u yo'q.
         ndk { abiFilters += if (providers.gradleProperty("emulyator").isPresent) listOf("x86_64") else listOf("arm64-v8a", "armeabi-v7a") }
         testInstrumentationRunner = "uz.jarvis.app.Check"
-        versionName = "0.5.$versionCode"
+        versionName = "0.6.$versionCode"
     }
 
     // Sinov aynan telefonga boradigan (release) kodda o'tadi.
